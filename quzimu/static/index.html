@@ -1,0 +1,104 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>去字幕工作台</title>
+  <link rel="stylesheet" href="/static/app.css?v=2">
+  <script src="/static/app.js?v=2" defer></script>
+</head>
+<body>
+  <aside class="rail">
+    <div class="brand"><span class="brand-icon" data-icon="film"></span><div><strong>去字幕</strong><small>视频处理工作台</small></div></div>
+    <nav aria-label="工作区">
+      <a href="#new-job" class="active"><span data-icon="plus"></span>新建任务</a>
+      <a href="#source-queue"><span data-icon="link"></span>下载队列</a>
+      <a href="#repair-queue"><span data-icon="captions"></span>去字幕队列</a>
+    </nav>
+    <div class="device"><span class="dot" id="device-dot"></span><div><strong id="device-title">检查 CUDA</strong><small id="device-detail">本机推理</small></div></div>
+  </aside>
+  <main>
+    <header class="page-header">
+      <div><p class="eyebrow">工作区</p><h1>视频处理</h1></div>
+      <div class="local"><span data-icon="server"></span>本机工作台</div>
+    </header>
+    <section class="intake" id="new-job" aria-labelledby="intake-title">
+      <div class="intake-title"><span class="surface-icon" data-icon="link"></span><h2 id="intake-title">添加视频</h2></div>
+      <form id="source-form">
+        <label for="source-url">TikTok 视频链接</label>
+        <div class="intake-line">
+          <input id="source-url" name="url" type="url" maxlength="2048" placeholder="https://www.tiktok.com/@账号/video/…" required>
+          <button class="primary" type="submit"><span data-icon="plus"></span>加入下载队列</button>
+        </div>
+      </form>
+      <div class="upload-line">
+        <input type="file" id="import-file" accept=".mp4,video/mp4" hidden>
+        <button id="import-button" class="plain"><span data-icon="upload"></span>导入本地 MP4</button>
+        <span id="intake-message" class="notification" role="status"></span>
+      </div>
+    </section>
+
+    <section class="queue" id="source-queue" aria-labelledby="source-title">
+      <div class="section-head">
+        <div class="section-label"><span class="surface-icon" data-icon="download"></span><h2 id="source-title">下载队列</h2></div>
+        <span class="queue-count" id="source-count"></span>
+      </div>
+      <div class="queue-grid">
+        <div class="columns" aria-hidden="true"><span>来源</span><span>状态</span><span>提交时间</span><span>操作</span></div>
+        <div id="source-list"></div>
+      </div>
+    </section>
+    <section class="queue" id="repair-queue" aria-labelledby="repair-title">
+      <div class="section-head">
+        <div class="section-label"><span class="surface-icon" data-icon="captions"></span><h2 id="repair-title">去字幕队列</h2></div>
+        <span class="queue-count" id="repair-count"></span>
+      </div>
+      <div class="queue-grid">
+        <div class="columns" aria-hidden="true"><span>视频</span><span>状态</span><span>提交时间</span><span>操作</span></div>
+        <div id="repair-list"></div>
+      </div>
+      <p id="connection" class="connection" role="status"></p>
+    </section>
+  </main>
+
+  <dialog id="preview-dialog" aria-labelledby="preview-title">
+    <header class="dialog-header"><h2 id="preview-title"></h2><button id="close-preview" class="icon-button" aria-label="关闭" title="关闭"><span data-icon="x"></span></button></header>
+    <div class="dialog-body">
+    <div id="player-wrap">
+      <video id="preview-video" controls playsinline preload="metadata"></video>
+      <div id="region-plane" hidden></div>
+    </div>
+    <div id="region-transport" hidden>
+      <button id="region-play" class="icon-button" aria-label="播放" title="播放"><span data-icon="play"></span></button>
+      <input id="region-time" type="range" min="0" max="1" step=".01" value="0" aria-label="预览进度">
+      <time id="region-clock">0:00</time>
+    </div>
+    <div id="region-controls" hidden>
+      <div class="region-label">
+        <h3>检测方式</h3>
+        <div class="mode-switch" role="group" aria-label="检测方式">
+          <button type="button" id="mode-auto" aria-pressed="true">全画面自动检测</button>
+          <button type="button" id="mode-manual" aria-pressed="false">手动框选区域</button>
+        </div>
+      </div>
+      <p id="auto-region-note" class="auto-note">逐帧自动识别清晰且连续出现的中英文字幕、移位字幕与顶部固定水印（含半透明底条），无需手动框选。</p>
+      <div id="manual-region-wrap" hidden>
+        <div class="region-label"><h3>字幕区域</h3><div class="region-actions"><button class="plain" id="draw-region" aria-pressed="false">框选</button><button class="plain" id="add-region" aria-pressed="false"><span data-icon="plus"></span>添加选区</button></div></div>
+        <div class="region-picker"><div id="region-tabs" role="group" aria-label="字幕选区"></div><button id="remove-region" class="icon-button" aria-label="删除选区" title="删除选区"><span data-icon="trash"></span></button><button class="plain" id="reset-region">恢复默认</button></div>
+        <div class="region-inputs">
+          <label>左侧 %<input class="region-value" data-part="x" type="number" min="0" max="97.5" step=".1"></label>
+          <label>顶部 %<input class="region-value" data-part="y" type="number" min="0" max="97.5" step=".1"></label>
+          <label>宽度 %<input class="region-value" data-part="w" type="number" min="2.5" max="100" step=".1"></label>
+          <label>高度 %<input class="region-value" data-part="h" type="number" min="2.5" max="100" step=".1"></label>
+        </div>
+      </div>
+    </div>
+    </div>
+    <footer class="dialog-footer">
+      <p id="dialog-message" role="status"></p>
+      <a id="preview-download" class="button"><span data-icon="download"></span>下载</a>
+      <button class="primary" id="queue-repair" hidden><span data-icon="captions"></span>加入去字幕队列</button>
+    </footer>
+  </dialog>
+</body>
+</html>

@@ -1,0 +1,13 @@
+.venv/
+.runtime/
+data/
+docs/
+tests/
+tools/
+**/__pycache__/
+*.pyc
+*.pyo
+*.log
+*.mp4
+*.zip
+.git/

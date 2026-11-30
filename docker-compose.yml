@@ -1,0 +1,26 @@
+services:
+  quzimu:
+    build: .
+    image: quzimu:cuda
+    container_name: quzimu
+    restart: unless-stopped
+    shm_size: "2gb"
+    ports:
+      - "8765:8765"
+    environment:
+      QUZIMU_HOST: "0.0.0.0"
+      QUZIMU_PORT: "8765"
+      QUZIMU_DATA: "/app/data"
+    volumes:
+      - ./data:/app/data
+      - ./.runtime/ocr:/app/.runtime/ocr:ro
+      - ./.runtime/lama:/app/.runtime/lama:ro
+      - ./.runtime/propainter:/app/.runtime/propainter:ro
+      - ./.runtime/minimax-remover:/app/.runtime/minimax-remover:ro
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: 1
+              capabilities: [gpu]
