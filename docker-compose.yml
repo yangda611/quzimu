@@ -11,6 +11,7 @@ services:
       QUZIMU_HOST: "0.0.0.0"
       QUZIMU_PORT: "8765"
       QUZIMU_DATA: "/app/data"
+      PYTORCH_CUDA_ALLOC_CONF: "expandable_segments:True"
     volumes:
       - ./data:/app/data
       - ./.runtime/ocr:/app/.runtime/ocr:ro

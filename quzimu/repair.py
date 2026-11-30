@@ -381,7 +381,7 @@ class SubtitleDetector:
                                 "CUDAExecutionProvider",
                                 {
                                     "arena_extend_strategy": "kSameAsRequested",
-                                    "gpu_mem_limit": 1024 * 1024 * 1024,
+                                    "gpu_mem_limit": 640 * 1024 * 1024,
                                 },
                             ),
                             "CPUExecutionProvider",
@@ -1192,9 +1192,9 @@ class ProPainter:
 class MiniMaxRemover:
     engine_name = "MiniMax-Remover CUDA"
     steps = 12
-    max_side = 832
-    max_area = 832 * 480
-    pad_xy = 144
+    max_side = 640
+    max_area = 640 * 384
+    pad_xy = 96
 
     def __init__(self):
         import torch
@@ -1321,7 +1321,8 @@ class MiniMaxRemover:
                     inp = torch.cat([latents, masked_latents, masks_latents], dim=1)
                     noise_pred = self.transformer(hidden_states=inp, timestep=step_t.expand(1))[0]
                     latents = scheduler.step(noise_pred, step_t, latents, return_dict=False)[0]
-            del masked_latents, masks_latents
+                    del inp, noise_pred
+            del masked_latents, masks_latents, scheduler
             self.transformer.to("cpu")
             torch.cuda.empty_cache()
 
@@ -1550,7 +1551,7 @@ class RepairEngine:
                 adaptive_mask = lambda frame: self.detector.mask(frame, regions)
         channel_count = 2 if auto else (len(regions) if regions else 1)
         use_minimax = minimax_installed()
-        win_core, win_overlap = (41, 4) if use_minimax else (36, 6)
+        win_core, win_overlap = (25, 4) if use_minimax else (36, 6)
         for chunk, core in windows(
             _scene_inputs(cap, options.get("roi", ROI), check, adaptive_mask, raw_only=auto),
             core=win_core,
