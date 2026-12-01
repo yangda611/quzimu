@@ -1,6 +1,8 @@
 .venv/
 .runtime/
 data/
+dist/
+app/
 docs/
 tests/
 tools/
@@ -10,5 +12,6 @@ tools/
 *.log
 *.mp4
 !quzimu/assets/pip/*.mp4
+!quzimu/assets/sweep/*.mp4
 *.zip
 .git/

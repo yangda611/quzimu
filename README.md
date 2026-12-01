@@ -206,9 +206,26 @@ py -3.12 -m venv .venv
 
 ---
 
-### 方式三：Docker + NVIDIA GPU 部署（Linux / WSL2）
+### 方式三：Docker + NVIDIA GPU 部署（支持网页一键热更新，推荐整洁运维）
 
-项目已提供 [Dockerfile](Dockerfile) 与 [docker-compose.yml](docker-compose.yml)，镜像内置 Python 3.12、FFmpeg、PyTorch 2.7.1（CUDA 12.6 + cuDNN 9）以及 `requirements.txt` 中的全部依赖（含 `onnxruntime-gpu`）。
+项目已提供 [Dockerfile](Dockerfile)、[docker-compose.yml](docker-compose.yml)、[tools/deploy_docker.ps1](tools/deploy_docker.ps1) 与 [tools/export_docker_bundle.ps1](tools/export_docker_bundle.ps1)。镜像内置 Python 3.12、FFmpeg、PyTorch 2.7.1（CUDA 12.6 + cuDNN 9）与全部依赖，并以 `launcher/supervisor.py` 托管运行：
+
+- **底座与代码分层**：镜像本身几乎不需要反复重编；业务代码持久化挂载在 `./app:/app/app`，后续发版可直接通过网页 **「团队队列监控 → 一键更新并重启 / 上传离线更新包 (.zip)」** 在容器内几秒完成热更新与自动回滚，重启容器或重启电脑后版本依然保留。
+- **自动兼容镜像升级**：若以后重新执行 `docker compose up -d --build` 构建了更高版本号的镜像，容器启动时会自动用新版刷新 `./app/current`；若 `./app/current` 已通过网页更新到更高版本，重启容器绝不会回退。
+
+#### Windows GPU 电脑一键 Docker 部署（二选一）
+
+- **离线导出给新电脑（免新机编译镜像、免重新下载模型）**：
+  1. 在开发机运行：
+     ```powershell
+     powershell -NoProfile -ExecutionPolicy Bypass -File tools/export_docker_bundle.ps1
+     ```
+  2. 将 `dist/Quzimu-Docker-Bundle/` 拷到公司装有 Docker Desktop（开启 WSL2 + NVIDIA GPU）的 Windows 电脑，双击 **`一键导入并启动Docker.bat`** 即可完成镜像导入、自动生成 `.env`（含宿主机真实局域网 IP 与网页管理员口令）、防火墙放行与容器启动。
+- **在目标电脑直接在线一键部署**：
+  ```powershell
+  powershell -NoProfile -ExecutionPolicy Bypass -File tools/deploy_docker.ps1 -DownloadModels -ConfigureFirewall
+  ```
+  脚本会自动补齐 PP-OCRv4 + MiniMax-Remover（走 `hf-mirror.com`）、生成 `.env` 并启动容器，完成后会直接打印**公司局域网访问地址**与**网页管理员口令**。
 
 #### 1. 前置要求
 
@@ -223,11 +240,12 @@ docker run --rm --gpus all nvidia/cuda:12.6.0-base-ubuntu22.04 nvidia-smi
 
 #### 2. 准备宿主机模型目录（重要）
 
-**Docker 镜像本身不包含模型权重**，`docker-compose.yml` 会将宿主机项目目录下的 `.runtime/` 只读挂载进容器：
+**Docker 镜像本身不包含模型权重**，`docker-compose.yml` 会将宿主机项目目录下的 `data/`、`app/` 和 `.runtime/` 挂载进容器：
 
 ```yaml
 volumes:
   - ./data:/app/data
+  - ./app:/app/app
   - ./.runtime/ocr:/app/.runtime/ocr:ro
   - ./.runtime/lama:/app/.runtime/lama:ro
   - ./.runtime/propainter:/app/.runtime/propainter:ro

@@ -3,6 +3,7 @@
 data/
 dist/
 app/
+.env
 server.env
 __pycache__/
 *.py[cod]

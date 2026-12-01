@@ -10,9 +10,9 @@ from unittest.mock import patch
 
 from fastapi.testclient import TestClient
 
-from launcher.supervisor import _rollback_update, _swap_in_update
+from launcher.supervisor import _rollback_update, _swap_in_update, _sync_initial_app
 from launcher.write_windows_scripts import write_windows_scripts
-from quzimu.updater import EXIT_APPLY_UPDATE, is_newer_version, parse_version, sha256_file
+from quzimu.updater import EXIT_APPLY_UPDATE, discover_lan_urls, is_newer_version, parse_version, sha256_file
 from quzimu.web import create_app
 
 
@@ -242,6 +242,176 @@ class UpdaterAndDeployTests(unittest.TestCase):
                 "卸载开机自启.bat",
             ):
                 self.assertTrue((home / name).is_file(), f"Missing generated script: {name}")
+
+    def test_github_api_403_falls_back_to_web_release_check(self):
+        import httpx
+
+        origin = {"Origin": "http://testserver"}
+        with tempfile.TemporaryDirectory() as temp:
+            home = Path(temp)
+            data_dir = home / "data"
+            app = create_app(data_dir, home=home, hosts=["testserver"])
+
+            # Case 1: api.github.com returns 403 rate limit -> falls back to latest.json via github.com
+            def fake_get_manifest(url, **kwargs):
+                if url.startswith("https://api.github.com/"):
+                    return httpx.Response(
+                        403,
+                        headers={"x-ratelimit-remaining": "0"},
+                        json={"message": "API rate limit exceeded for 1.2.3.4"},
+                        request=httpx.Request("GET", url),
+                    )
+                if url.endswith("/releases/latest/download/latest.json"):
+                    return httpx.Response(
+                        200,
+                        json={
+                            "version": "1.2.0",
+                            "tag": "v1.2.0",
+                            "notes": "Fallback release notes",
+                            "download_url": "quzimu-app-v1.2.0.zip",
+                            "sha256": "a" * 64,
+                        },
+                        request=httpx.Request("GET", url),
+                    )
+                return httpx.Response(404, request=httpx.Request("GET", url))
+
+            with TestClient(app) as client:
+                client.get("/")
+                with patch("quzimu.updater.httpx.get", side_effect=fake_get_manifest):
+                    res = client.post("/api/system/update/check", json={}, headers=origin)
+                    self.assertEqual(res.status_code, 200)
+                    latest = res.json()["latest"]
+                    self.assertEqual(latest["version"], "1.2.0")
+                    self.assertTrue(latest["has_update"])
+                    self.assertEqual(
+                        latest["download_url"],
+                        "https://github.com/yangda611/quzimu/releases/download/v1.2.0/quzimu-app-v1.2.0.zip",
+                    )
+
+                # Case 2: api.github.com returns 403 and repo has no releases yet -> web redirect shows 404 no release
+                def fake_get_403_only(url, **kwargs):
+                    if url.startswith("https://api.github.com/"):
+                        return httpx.Response(
+                            403,
+                            headers={"x-ratelimit-remaining": "0"},
+                            json={"message": "API rate limit exceeded"},
+                            request=httpx.Request("GET", url),
+                        )
+                    return httpx.Response(404, request=httpx.Request("GET", url))
+
+                def fake_head_no_release(url, **kwargs):
+                    return httpx.Response(
+                        200,
+                        request=httpx.Request("HEAD", "https://github.com/yangda611/quzimu/releases"),
+                    )
+
+                with patch("quzimu.updater.httpx.get", side_effect=fake_get_403_only), patch(
+                    "quzimu.updater.httpx.head", side_effect=fake_head_no_release
+                ):
+                    res2 = client.post("/api/system/update/check", json={}, headers=origin)
+                    self.assertEqual(res2.status_code, 404)
+                    self.assertIn("尚未发布任何 Release", res2.json()["detail"])
+
+                # Case 3: api.github.com returns 403 and release exists without latest.json -> tag redirect works
+                def fake_head_with_tag(url, **kwargs):
+                    if url.endswith("/releases/latest"):
+                        return httpx.Response(
+                            200,
+                            request=httpx.Request("HEAD", "https://github.com/yangda611/quzimu/releases/tag/v1.3.0"),
+                        )
+                    return httpx.Response(404, request=httpx.Request("HEAD", url))
+
+                with patch("quzimu.updater.httpx.get", side_effect=fake_get_403_only), patch(
+                    "quzimu.updater.httpx.head", side_effect=fake_head_with_tag
+                ):
+                    res3 = client.post("/api/system/update/check", json={}, headers=origin)
+                    self.assertEqual(res3.status_code, 200)
+                    latest3 = res3.json()["latest"]
+                    self.assertEqual(latest3["version"], "1.3.0")
+                    self.assertEqual(
+                        latest3["download_url"],
+                        "https://github.com/yangda611/quzimu/archive/refs/tags/v1.3.0.zip",
+                    )
+
+                # Case 4: Both API (403 rate limit) and web fallback fail -> clear Chinese rate-limit message
+                with patch("quzimu.updater.httpx.get", side_effect=fake_get_403_only), patch(
+                    "quzimu.updater.httpx.head", side_effect=httpx.ConnectError("offline")
+                ):
+                    res4 = client.post("/api/system/update/check", json={}, headers=origin)
+                    self.assertEqual(res4.status_code, 502)
+                    self.assertIn("匿名限流", res4.json()["detail"])
+
+                # Case 5: github_proxy configured -> fetches latest.json through proxy without hitting api.github.com
+                client.patch(
+                    "/api/system/update/config",
+                    json={"github_proxy": "https://gh-proxy.com/"},
+                    headers=origin,
+                )
+                seen_urls = []
+
+                def fake_get_proxied(url, **kwargs):
+                    seen_urls.append(url)
+                    if url == "https://gh-proxy.com/https://github.com/yangda611/quzimu/releases/latest/download/latest.json":
+                        return httpx.Response(
+                            200,
+                            json={
+                                "version": "1.4.0",
+                                "tag": "v1.4.0",
+                                "download_url": "https://github.com/yangda611/quzimu/releases/download/v1.4.0/quzimu-app-v1.4.0.zip",
+                            },
+                            request=httpx.Request("GET", url),
+                        )
+                    raise AssertionError(f"Unexpected URL: {url}")
+
+                with patch("quzimu.updater.httpx.get", side_effect=fake_get_proxied):
+                    res5 = client.post("/api/system/update/check", json={}, headers=origin)
+                    self.assertEqual(res5.status_code, 200)
+                    latest5 = res5.json()["latest"]
+                    self.assertEqual(latest5["version"], "1.4.0")
+                    self.assertEqual(
+                        latest5["download_url"],
+                        "https://gh-proxy.com/https://github.com/yangda611/quzimu/releases/download/v1.4.0/quzimu-app-v1.4.0.zip",
+                    )
+                    self.assertEqual(len(seen_urls), 1)
+
+    def test_docker_mode_app_seed_preserves_hot_update_and_respects_lan_urls(self):
+        import logging
+
+        logger = logging.getLogger("test.docker_supervisor")
+        with tempfile.TemporaryDirectory() as temp:
+            home = Path(temp)
+            baked = home / "quzimu"
+            baked.mkdir(parents=True)
+            (baked / "__init__.py").write_text('__version__ = "1.0.0"\n', encoding="utf-8")
+
+            # 1. First container boot seeds app/current from baked image
+            slot = _sync_initial_app(home, logger)
+            self.assertIn("1.0.0", (slot / "quzimu" / "__init__.py").read_text(encoding="utf-8"))
+
+            # 2. Web hot-update upgrades persisted app/current to 1.2.0 -> restart must NOT downgrade
+            (slot / "quzimu" / "__init__.py").write_text('__version__ = "1.2.0"\n', encoding="utf-8")
+            slot2 = _sync_initial_app(home, logger)
+            self.assertIn("1.2.0", (slot2 / "quzimu" / "__init__.py").read_text(encoding="utf-8"))
+
+            # 3. Later image rebuild with newer 2.0.0 refreshes persisted slot
+            (baked / "__init__.py").write_text('__version__ = "2.0.0"\n', encoding="utf-8")
+            slot3 = _sync_initial_app(home, logger)
+            self.assertIn("2.0.0", (slot3 / "quzimu" / "__init__.py").read_text(encoding="utf-8"))
+
+            # 4. Docker env overrides LAN URLs & exposes in_docker flag
+            with patch.dict(os.environ, {
+                "QUZIMU_IN_DOCKER": "1",
+                "QUZIMU_SUPERVISED": "1",
+                "QUZIMU_LAN_URLS": "http://192.168.1.88:8765, http://10.0.0.5:8765",
+            }):
+                self.assertEqual(discover_lan_urls(8765), ["http://192.168.1.88:8765", "http://10.0.0.5:8765"])
+                app = create_app(home / "data", home=home, hosts=["testserver"])
+                with TestClient(app) as client:
+                    client.get("/")
+                    st = client.get("/api/system/update").json()
+                    self.assertTrue(st["in_docker"])
+                    self.assertTrue(st["supervised"])
+                    self.assertEqual(st["lan_urls"], ["http://192.168.1.88:8765", "http://10.0.0.5:8765"])
 
 
 if __name__ == "__main__":

@@ -9,13 +9,16 @@ Runs outside ``app/current`` so it can safely:
 """
 
 import argparse
+import hashlib
 import json
 import logging
 import os
+import re
 import shutil
 import signal
 import subprocess
 import sys
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -70,18 +73,61 @@ def _health_check(port, proc, timeout=40.0):
     return False, "健康检查超时（40 秒内未响应 /api/health）"
 
 
+def _read_pkg_version(init_file):
+    try:
+        text = Path(init_file).read_text(encoding="utf-8", errors="ignore")
+    except OSError:
+        return (0, 0, 0)
+    match = re.search(r"""__version__\s*=\s*["']([^"']+)["']""", text)
+    if not match:
+        return (0, 0, 0)
+    nums = [int(n) for n in re.findall(r"\d+", match.group(1))[:3]]
+    while len(nums) < 3:
+        nums.append(0)
+    return tuple(nums)
+
+
+def _file_sha256(path):
+    h = hashlib.sha256()
+    with Path(path).open("rb") as handle:
+        for chunk in iter(lambda: handle.read(65536), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
 def _sync_initial_app(home_dir, logger):
-    """Ensure ``<home>/app/current`` exists when launched from a dev repo."""
+    """Ensure ``<home>/app/current`` exists and stays ahead of baked-in image code."""
     app_current = home_dir / "app" / "current"
-    if (app_current / "quzimu" / "__init__.py").is_file():
+    cur_init = app_current / "quzimu" / "__init__.py"
+    repo_init = home_dir / "quzimu" / "__init__.py"
+
+    needs_seed = False
+    if not cur_init.is_file():
+        needs_seed = True
+    elif repo_init.is_file():
+        baked_ver = _read_pkg_version(repo_init)
+        cur_ver = _read_pkg_version(cur_init)
+        if baked_ver > cur_ver:
+            logger.info(
+                "Baked-in image version %s is newer than persisted %s; refreshing %s",
+                baked_ver,
+                cur_ver,
+                app_current,
+            )
+            needs_seed = True
+
+    if not needs_seed:
         return app_current
-    repo_pkg = home_dir / "quzimu" / "__init__.py"
-    if repo_pkg.is_file():
-        logger.info("Initializing managed app slot at %s from repo checkout", app_current)
+
+    if repo_init.is_file():
+        logger.info("Initializing managed app slot at %s from bundled code", app_current)
         app_current.mkdir(parents=True, exist_ok=True)
+        dst_pkg = app_current / "quzimu"
+        if dst_pkg.exists():
+            shutil.rmtree(dst_pkg, ignore_errors=True)
         shutil.copytree(
             home_dir / "quzimu",
-            app_current / "quzimu",
+            dst_pkg,
             ignore=shutil.ignore_patterns("__pycache__", "*.pyc"),
             dirs_exist_ok=True,
         )
@@ -90,6 +136,28 @@ def _sync_initial_app(home_dir, logger):
             shutil.copy2(req, app_current / "requirements.txt")
         return app_current
     raise RuntimeError(f"Could not find quzimu package under {home_dir}")
+
+
+def _sync_docker_requirements_if_needed(home_dir, code_root, python_exe, logger):
+    """In Docker, if persisted app/current/requirements.txt differs from baked-in image, re-apply pip."""
+    in_docker = os.getenv("QUZIMU_IN_DOCKER", "0") == "1" or Path("/.dockerenv").exists()
+    if not in_docker:
+        return
+    cur_req = Path(code_root) / "requirements.txt"
+    base_req = Path(home_dir) / "requirements.txt"
+    if not cur_req.is_file():
+        return
+    marker = Path("/tmp/quzimu_req.sha256")
+    cur_hash = _file_sha256(cur_req)
+    base_hash = _file_sha256(base_req) if base_req.is_file() else ""
+    applied_hash = marker.read_text(encoding="utf-8").strip() if marker.is_file() else base_hash
+    if cur_hash != applied_hash:
+        pypi_index = os.getenv("QUZIMU_PYPI_INDEX", "https://pypi.tuna.tsinghua.edu.cn/simple").strip()
+        ok, err = _install_requirements(python_exe, cur_req, pypi_index, logger)
+        if ok:
+            marker.write_text(cur_hash, encoding="utf-8")
+        else:
+            logger.warning("Startup requirement sync warning: %s", err)
 
 
 def _install_requirements(python_exe, req_file, pypi_index, logger):
@@ -203,6 +271,42 @@ def run_supervisor(home_dir, host="0.0.0.0", port=8765, python_exe=None):
         cmd = [str(python_exe), "-m", "quzimu", "--host", host, "--port", str(port)]
         logger.info("Starting Quzimu server: %s (code_root=%s)", " ".join(cmd), code_root)
         creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if not sys.stdout else 0
+        in_docker = env.get("QUZIMU_IN_DOCKER", "0") == "1" or Path("/.dockerenv").exists()
+        if in_docker and sys.stdout and hasattr(sys.stdout, "write"):
+            proc = subprocess.Popen(
+                cmd,
+                cwd=str(home_dir),
+                env=env,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                bufsize=1,
+            )
+
+            def _tee(pipe, fh):
+                try:
+                    for line in pipe:
+                        try:
+                            sys.stdout.write(line)
+                            sys.stdout.flush()
+                        except OSError:
+                            pass
+                        try:
+                            fh.write(line)
+                            fh.flush()
+                        except OSError:
+                            pass
+                finally:
+                    try:
+                        pipe.close()
+                    except OSError:
+                        pass
+
+            threading.Thread(target=_tee, args=(proc.stdout, log_handle), daemon=True).start()
+            return proc, log_handle
+
         proc = subprocess.Popen(
             cmd,
             cwd=str(home_dir),
@@ -216,6 +320,7 @@ def run_supervisor(home_dir, host="0.0.0.0", port=8765, python_exe=None):
     backoff = 2.0
     try:
         code_root = _sync_initial_app(home_dir, logger)
+        _sync_docker_requirements_if_needed(home_dir, code_root, python_exe, logger)
         pending_verify = None
 
         while not stop_requested:

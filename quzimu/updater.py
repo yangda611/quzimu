@@ -12,7 +12,7 @@ import threading
 import time
 import zipfile
 from pathlib import Path
-from urllib.parse import urljoin, urlsplit
+from urllib.parse import unquote, urljoin, urlsplit
 
 import httpx
 
@@ -62,6 +62,12 @@ def sha256_file(path):
 
 
 def discover_lan_urls(port=8765):
+    configured = (os.getenv("QUZIMU_LAN_URLS") or os.getenv("QUZIMU_PUBLIC_URL") or "").strip()
+    if configured:
+        urls = [item.strip().rstrip("/") for item in configured.split(",") if item.strip()]
+        if urls:
+            return urls
+
     found = []
     seen = set()
 
@@ -329,6 +335,8 @@ class UpdateManager:
             return True
         if self.password_configured():
             raise Rejected(403, "此操作需要管理员权限，请先输入局域网管理员口令解锁。")
+        if self.is_docker():
+            raise Rejected(403, "Docker 模式下请在 .env 或 docker-compose.yml 中配置 QUZIMU_ADMIN_PASSWORD 后解锁管理权限。")
         raise Rejected(403, "此操作仅限服务器本机访问，或请先在服务器本机设置局域网管理员口令。")
 
     def admin_summary(self, request):
@@ -380,6 +388,10 @@ class UpdateManager:
     def is_supervised():
         return os.getenv("QUZIMU_SUPERVISED", "0") == "1"
 
+    @staticmethod
+    def is_docker():
+        return os.getenv("QUZIMU_IN_DOCKER", "0") == "1" or Path("/.dockerenv").exists()
+
     def last_state(self):
         if not self.state_path.is_file():
             return None
@@ -399,6 +411,7 @@ class UpdateManager:
         payload = {
             "version": __version__,
             "supervised": self.is_supervised(),
+            "in_docker": self.is_docker(),
             "draining": draining,
             "running_jobs": running_total,
             "admin": admin,
@@ -453,21 +466,157 @@ class UpdateManager:
             "has_update": is_newer_version(version, __version__),
         }
 
-    def _fetch_github_release(self, repo, proxy_prefix="", timeout=15):
-        api_url = f"https://api.github.com/repos/{repo}/releases/latest"
+    def _github_api_headers(self):
         headers = {
             "Accept": "application/vnd.github+json",
             "User-Agent": f"Quzimu/{__version__}",
         }
+        token = (os.getenv("QUZIMU_GITHUB_TOKEN") or os.getenv("GITHUB_TOKEN") or "").strip()
+        if token:
+            headers["Authorization"] = f"Bearer {token}"
+        return headers
+
+    @staticmethod
+    def _format_github_api_error(resp):
+        detail = ""
+        try:
+            body = resp.json()
+            if isinstance(body, dict):
+                detail = str(body.get("message") or "").strip()
+        except Exception:
+            pass
+        remaining = str(resp.headers.get("x-ratelimit-remaining", "")).strip()
+        if resp.status_code in (403, 429) and (remaining == "0" or "rate limit" in detail.lower()):
+            return (
+                f"GitHub API 触发匿名限流（HTTP {resp.status_code}，同 IP 每小时上限 60 次），且网页降级检查失败。"
+                "可稍后重试、配置环境变量 QUZIMU_GITHUB_TOKEN、配置自定义更新源或上传离线更新包。"
+            )
+        if detail:
+            return f"GitHub API 返回异常（HTTP {resp.status_code}：{detail}）。"
+        return f"GitHub API 返回异常（HTTP {resp.status_code}）。"
+
+    def _fetch_github_release_via_web(self, repo, proxy_prefix="", timeout=15):
+        """Fallback without api.github.com (avoids 60 req/hr IP rate limit and supports github_proxy)."""
+        headers = {"User-Agent": f"Quzimu/{__version__}"}
+
+        # 1. Try release latest.json directly (supports github_proxy, zero API rate limit)
+        manifest_raw = f"https://github.com/{repo}/releases/latest/download/latest.json"
+        manifest_url = _apply_github_proxy(manifest_raw, proxy_prefix)
+        try:
+            m_resp = httpx.get(manifest_url, follow_redirects=True, timeout=timeout, headers=headers)
+            if m_resp.is_success:
+                data = m_resp.json()
+                if isinstance(data, dict):
+                    version = str(data.get("version") or "").strip().lstrip("vV")
+                    if version:
+                        tag = str(data.get("tag") or f"v{version}").strip()
+                        raw_dl = str(data.get("download_url") or data.get("url") or "").strip()
+                        if not raw_dl:
+                            raw_dl = f"https://github.com/{repo}/releases/download/{tag}/quzimu-app-v{version}.zip"
+                        elif not raw_dl.startswith(("http://", "https://")):
+                            raw_dl = f"https://github.com/{repo}/releases/download/{tag}/{raw_dl.lstrip('/')}"
+                        return {
+                            "source": "github",
+                            "repo": repo,
+                            "version": version,
+                            "tag": tag or f"v{version}",
+                            "notes": str(data.get("notes") or data.get("body") or "").strip(),
+                            "published_at": str(data.get("published_at") or ""),
+                            "download_url": _apply_github_proxy(raw_dl, proxy_prefix),
+                            "sha256": str(data.get("sha256") or "").strip().lower(),
+                            "checked_at": time.time(),
+                            "has_update": is_newer_version(version, __version__),
+                        }
+        except Exception:
+            pass
+
+        # 2. Probe https://github.com/{repo}/releases/latest redirect (no API rate limit)
+        latest_page_url = f"https://github.com/{repo}/releases/latest"
+        try:
+            resp = httpx.head(latest_page_url, follow_redirects=True, timeout=timeout, headers=headers)
+            if resp.status_code == 405:
+                resp = httpx.get(latest_page_url, follow_redirects=True, timeout=timeout, headers=headers)
+        except httpx.HTTPError:
+            return None
+
+        if resp.status_code == 404:
+            raise Rejected(404, f"仓库 {repo} 不存在、为私有仓库或尚未发布任何 Release。")
+        if resp.status_code >= 400:
+            return None
+
+        final_path = urlsplit(str(resp.url)).path.rstrip("/")
+        if "/releases/tag/" in final_path:
+            tag = unquote(final_path.split("/releases/tag/", 1)[1].split("/", 1)[0]).strip()
+            version = tag.lstrip("vV")
+            if not version:
+                return None
+
+            asset_raw = f"https://github.com/{repo}/releases/download/{tag}/quzimu-app-v{version}.zip"
+            asset_url = _apply_github_proxy(asset_raw, proxy_prefix)
+            sha256_expected = ""
+            download_url = _apply_github_proxy(f"https://github.com/{repo}/archive/refs/tags/{tag}.zip", proxy_prefix)
+            try:
+                asset_head = httpx.head(asset_url, follow_redirects=True, timeout=timeout, headers=headers)
+                if asset_head.is_success:
+                    download_url = asset_url
+                    sha_url = _apply_github_proxy(f"{asset_raw}.sha256", proxy_prefix)
+                    sha_resp = httpx.get(sha_url, follow_redirects=True, timeout=timeout, headers=headers)
+                    if sha_resp.is_success:
+                        token = sha_resp.text.strip().split()[0].lower() if sha_resp.text.strip() else ""
+                        if re.fullmatch(r"[a-f0-9]{64}", token):
+                            sha256_expected = token
+            except Exception:
+                pass
+
+            return {
+                "source": "github",
+                "repo": repo,
+                "version": version,
+                "tag": tag or f"v{version}",
+                "notes": "",
+                "published_at": "",
+                "download_url": download_url,
+                "sha256": sha256_expected,
+                "checked_at": time.time(),
+                "has_update": is_newer_version(version, __version__),
+            }
+
+        if final_path.endswith("/releases"):
+            raise Rejected(404, f"仓库 {repo} 尚未发布任何 Release。")
+        return None
+
+    def _fetch_github_release(self, repo, proxy_prefix="", timeout=15):
+        # When a GitHub proxy is configured, prefer direct web/latest.json check first
+        # so environments that cannot reach api.github.com directly still work.
+        if (proxy_prefix or "").strip():
+            web_result = self._fetch_github_release_via_web(repo, proxy_prefix=proxy_prefix, timeout=timeout)
+            if web_result is not None:
+                return web_result
+
+        api_url = f"https://api.github.com/repos/{repo}/releases/latest"
+        headers = self._github_api_headers()
+        resp = None
+        api_exc = None
         try:
             resp = httpx.get(api_url, follow_redirects=True, timeout=timeout, headers=headers)
         except httpx.HTTPError as exc:
-            raise Rejected(502, f"连接 GitHub 检查更新失败（可配置镜像加速或自定义更新源）：{exc}") from None
+            api_exc = exc
+
+        if api_exc is not None:
+            if not (proxy_prefix or "").strip():
+                web_result = self._fetch_github_release_via_web(repo, proxy_prefix=proxy_prefix, timeout=timeout)
+                if web_result is not None:
+                    return web_result
+            raise Rejected(502, f"连接 GitHub 检查更新失败（可配置镜像加速或自定义更新源）：{api_exc}") from None
 
         if resp.status_code == 404:
             raise Rejected(404, f"仓库 {repo} 尚未发布任何 Release。")
         if resp.status_code >= 400:
-            raise Rejected(502, f"GitHub API 返回异常（HTTP {resp.status_code}）。")
+            if not (proxy_prefix or "").strip():
+                web_result = self._fetch_github_release_via_web(repo, proxy_prefix=proxy_prefix, timeout=timeout)
+                if web_result is not None:
+                    return web_result
+            raise Rejected(502, self._format_github_api_error(resp))
 
         release = resp.json()
         tag = str(release.get("tag_name") or "").strip()

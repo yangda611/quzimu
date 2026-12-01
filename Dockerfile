@@ -4,6 +4,8 @@ FROM ${BASE_IMAGE}
 ENV DEBIAN_FRONTEND=noninteractive \
     PYTHONUNBUFFERED=1 \
     PIP_NO_CACHE_DIR=1 \
+    QUZIMU_HOME=/app \
+    QUZIMU_IN_DOCKER=1 \
     QUZIMU_HOST=0.0.0.0 \
     QUZIMU_PORT=8765 \
     QUZIMU_DATA=/app/data
@@ -31,6 +33,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && rm -rf /var/lib/apt/lists/*
 
 COPY quzimu /app/quzimu
+COPY launcher /app/launcher
+RUN mkdir -p /app/app /app/data
 
 # Expose bundled CUDA 12.6 / cuDNN 9 shared libraries so onnxruntime-gpu uses CUDAExecutionProvider cleanly.
 ENV NVIDIA_LIBS="/usr/local/lib/python3.12/site-packages/nvidia"
@@ -38,7 +42,7 @@ ENV LD_LIBRARY_PATH="${NVIDIA_LIBS}/cudnn/lib:${NVIDIA_LIBS}/cublas/lib:${NVIDIA
 
 EXPOSE 8765
 
-HEALTHCHECK --interval=30s --timeout=5s --start-period=15s --retries=3 \
-    CMD curl -fsS http://127.0.0.1:8765/ >/dev/null || exit 1
+HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=3 \
+    CMD curl -fsS http://127.0.0.1:8765/api/health >/dev/null || exit 1
 
-CMD ["python", "-m", "quzimu"]
+CMD ["python", "/app/launcher/supervisor.py", "--home", "/app", "--host", "0.0.0.0", "--port", "8765"]

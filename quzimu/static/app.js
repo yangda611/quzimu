@@ -769,7 +769,9 @@ function renderServerUpdatePanel() {
   if (!data) return;
 
   const ver = data.version || statusData?.version || "1.0.0";
-  const modeText = data.supervised ? "守护托管模式（支持一键热更新与自动回滚）" : "手动启动模式（请用「启动去字幕服务端.bat」启用自动重启）";
+  const modeText = data.supervised
+    ? (data.in_docker ? "Docker 守护托管模式（支持网页一键热更新与自动回滚）" : "守护托管模式（支持一键热更新与自动回滚）")
+    : "手动启动模式（请用 Docker 或「启动去字幕服务端.bat」启用自动重启）";
   $("server-version-meta").textContent = `当前版本 v${ver} · ${modeText}`;
   $("rail-version-text").textContent = `v${ver}`;
 
@@ -802,6 +804,11 @@ function renderServerUpdatePanel() {
 
   $("update-admin-wrap").hidden = !admin.is_admin;
   $("update-guest-hint").hidden = admin.is_admin;
+  if (!admin.is_admin) {
+    $("update-guest-hint").textContent = data.in_docker && !admin.password_configured
+      ? "当前为 Docker 部署且尚未配置管理员口令。请在宿主机 .env 或 docker-compose.yml 中设置 QUZIMU_ADMIN_PASSWORD 并重启容器，即可在网页解锁并一键更新。"
+      : "当前为局域网访客视图。如需检查更新、上传离线更新包或调整算力并发，请在服务器本机打开页面或点击右上角「管理员解锁」。";
+  }
 
   const last = data.last_result;
   const lastBanner = $("update-last-banner");

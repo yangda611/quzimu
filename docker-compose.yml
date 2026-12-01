@@ -1,22 +1,31 @@
 services:
   quzimu:
     build: .
-    image: quzimu:cuda
+    image: ${QUZIMU_IMAGE:-quzimu:cuda}
     container_name: quzimu
     restart: unless-stopped
     shm_size: "2gb"
     ports:
-      - "8765:8765"
+      - "${QUZIMU_PORT:-8765}:8765"
     environment:
+      QUZIMU_HOME: "/app"
+      QUZIMU_IN_DOCKER: "1"
       QUZIMU_HOST: "0.0.0.0"
       QUZIMU_PORT: "8765"
       QUZIMU_DATA: "/app/data"
-      QUZIMU_REPAIR_WORKERS: "auto"
-      QUZIMU_PIPELINE_OVERLAP: "1"
-      QUZIMU_DEDUP_WORKERS: "2"
+      QUZIMU_ADMIN_PASSWORD: "${QUZIMU_ADMIN_PASSWORD:-}"
+      QUZIMU_LAN_URLS: "${QUZIMU_LAN_URLS:-}"
+      QUZIMU_GITHUB_PROXY: "${QUZIMU_GITHUB_PROXY:-}"
+      QUZIMU_GITHUB_TOKEN: "${QUZIMU_GITHUB_TOKEN:-}"
+      QUZIMU_PYPI_INDEX: "${QUZIMU_PYPI_INDEX:-https://pypi.tuna.tsinghua.edu.cn/simple}"
+      QUZIMU_MINIMAX_STEPS: "${QUZIMU_MINIMAX_STEPS:-6}"
+      QUZIMU_REPAIR_WORKERS: "${QUZIMU_REPAIR_WORKERS:-auto}"
+      QUZIMU_PIPELINE_OVERLAP: "${QUZIMU_PIPELINE_OVERLAP:-1}"
+      QUZIMU_DEDUP_WORKERS: "${QUZIMU_DEDUP_WORKERS:-2}"
       PYTORCH_CUDA_ALLOC_CONF: "expandable_segments:True"
     volumes:
       - ./data:/app/data
+      - ./app:/app/app
       - ./.runtime/ocr:/app/.runtime/ocr:ro
       - ./.runtime/lama:/app/.runtime/lama:ro
       - ./.runtime/propainter:/app/.runtime/propainter:ro
