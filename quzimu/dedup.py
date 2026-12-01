@@ -13,7 +13,7 @@ import cv2
 import numpy as np
 from PIL import Image, ImageDraw, ImageFont
 
-from .media import Cancelled, MediaError, media_process, probe, tool, validate_media
+from .media import Cancelled, MediaError, h264_encode_args, media_process, probe, tool, validate_media
 
 
 ASSETS_DIR = Path(__file__).resolve().parent / "assets"
@@ -541,53 +541,61 @@ class DedupEngine:
                 v_cur = "v_wm"
 
             filter_graph = ";".join(filters)
-            command = [
+            base_command = [
                 exe, "-y", "-v", "error", "-nostdin",
                 *inputs,
                 "-filter_complex", filter_graph,
                 "-map", f"[{v_cur}]",
             ]
             if has_audio and a_cur:
-                command.extend(["-map", f"[{a_cur}]", "-c:a", "aac", "-b:a", "128k"])
-            command.extend([
-                "-c:v", "libx264", "-preset", "fast", "-crf", "20",
-                "-pix_fmt", "yuv420p", "-movflags", "+faststart",
+                base_command.extend(["-map", f"[{a_cur}]", "-c:a", "aac", "-b:a", "128k"])
+            tail_command = [
+                "-movflags", "+faststart",
                 "-map_metadata", "-1",
                 "-progress", "pipe:1", "-nostats",
                 str(destination),
-            ])
+            ]
 
             progress(0.04)
             deadline = time.monotonic() + 900
             err_log = destination.with_name(destination.name + ".dedup.log")
+            enc_attempts = [h264_encode_args(out_w, out_h, crf=20, preset="fast", allow_nvenc=True)]
+            if "h264_nvenc" in enc_attempts[0]:
+                enc_attempts.append(h264_encode_args(out_w, out_h, crf=20, preset="fast", allow_nvenc=False))
             try:
-                with err_log.open("wb") as err_out, media_process(
-                    command,
-                    stdin=subprocess.DEVNULL,
-                    stdout=subprocess.PIPE,
-                    stderr=err_out,
-                ) as proc:
-                    assert proc.stdout is not None
-                    while True:
-                        check()
-                        if time.monotonic() > deadline:
-                            raise MediaError("视频去重处理超时，请重试。")
-                        line = proc.stdout.readline()
-                        if not line:
-                            if proc.poll() is not None:
-                                break
-                            time.sleep(0.05)
+                for attempt_idx, vcodec_args in enumerate(enc_attempts):
+                    command = [*base_command, *vcodec_args, *tail_command]
+                    with err_log.open("wb") as err_out, media_process(
+                        command,
+                        stdin=subprocess.DEVNULL,
+                        stdout=subprocess.PIPE,
+                        stderr=err_out,
+                    ) as proc:
+                        assert proc.stdout is not None
+                        while True:
+                            check()
+                            if time.monotonic() > deadline:
+                                raise MediaError("视频去重处理超时，请重试。")
+                            line = proc.stdout.readline()
+                            if not line:
+                                if proc.poll() is not None:
+                                    break
+                                time.sleep(0.05)
+                                continue
+                            text = line.decode("utf-8", errors="ignore").strip()
+                            if text.startswith("out_time_us=") or text.startswith("out_time_ms="):
+                                raw_val = text.split("=", 1)[1].strip()
+                                if raw_val.lstrip("-").isdigit():
+                                    sec = int(raw_val) / 1_000_000.0
+                                    if eff_duration > 0 and sec >= 0:
+                                        progress(min(0.95, 0.05 + 0.90 * (sec / eff_duration)))
+                            elif text == "progress=end":
+                                progress(0.96)
+                        if proc.returncode == 0:
+                            break
+                        if attempt_idx + 1 < len(enc_attempts):
+                            destination.unlink(missing_ok=True)
                             continue
-                        text = line.decode("utf-8", errors="ignore").strip()
-                        if text.startswith("out_time_us=") or text.startswith("out_time_ms="):
-                            raw_val = text.split("=", 1)[1].strip()
-                            if raw_val.lstrip("-").isdigit():
-                                sec = int(raw_val) / 1_000_000.0
-                                if eff_duration > 0 and sec >= 0:
-                                    progress(min(0.95, 0.05 + 0.90 * (sec / eff_duration)))
-                        elif text == "progress=end":
-                            progress(0.96)
-                    if proc.returncode != 0:
                         detail = ""
                         try:
                             detail = err_log.read_text("utf-8", errors="ignore").strip()[-240:]

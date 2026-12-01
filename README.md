@@ -36,9 +36,49 @@
 
 根据目标电脑的环境与网络情况，任选以下一种方式部署：
 
-- [方式一：Windows 新电脑全新安装（推荐）](#方式一windows-新电脑全新安装推荐)
+- [方式零：Windows 局域网服务端一键部署与自动更新（推荐，免装 Python/Git）](#方式零windows-局域网服务端一键部署与自动更新推荐免装-pythongit)
+- [方式一：Windows 新电脑开发态安装（`tools/setup.ps1`）](#方式一windows-新电脑全新安装推荐)
 - [方式二：从现有电脑快速迁移（免重复下载模型）](#方式二从现有电脑快速迁移免重复下载模型)
 - [方式三：Docker + NVIDIA GPU 部署（Linux / WSL2）](#方式三docker--nvidia-gpu-部署linux--wsl2)
+
+---
+
+### 方式零：Windows 局域网服务端一键部署与自动更新（推荐，免装 Python/Git）
+
+适合将项目部署到公司一台 Windows GPU 电脑上，让局域网同事直接通过浏览器访问，并支持在网页内**一键热更新业务代码（< 1 MB，不重复下载 PyTorch 与 AI 模型）**与失败自动回滚。
+
+#### A. 从当前开发机导出「离线便携整合包」（新电脑完全免下载）
+
+在已装好模型的开发机项目根目录运行：
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File tools/build_portable.ps1 -CreateZip
+```
+
+- 脚本会自动拉取并缓存独立可移植 Python 3.12（`python-build-standalone`，完全不写死绝对路径，可任意跨机拷贝）、安装依赖，并仅拷贝纯净的模型与 FFmpeg（自动跳过测试视频和本地 `data/`）。
+- 将生成的 `dist/Quzimu-Windows-Portable/` 拷贝到公司新 Windows GPU 电脑后：
+  1. 首次双击 **`放行局域网防火墙.bat`**（自动添加 TCP `8765` 入站规则）。
+  2. 双击 **`启动去字幕服务端.bat`** 启动守护托管模式，终端会打印公司局域网访问地址（如 `http://192.168.1.88:8765`）。
+  3. 如需后台无黑框运行并开机自启，双击 **`安装开机自启.bat`** 与 **`后台静默启动.vbs`**；停止时双击 **`停止服务.bat`**。
+
+#### B. 新 Windows 电脑「联网一键部署」（免预先安装 Python 3.12 与 Git）
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File tools/deploy_windows.ps1 -InstallDir D:\QuzimuServer -ConfigureFirewall
+```
+
+- 自动下载独立便携版 Python 3.12、PyTorch CUDA 12.6、FFmpeg、PP-OCRv4 以及 **MiniMax-Remover 主引擎**（默认启用清华 PyPI 与 `hf-mirror.com` 国内镜像）。
+- 如直连 GitHub 较慢，可附加 `-GitHubProxy "https://gh-proxy.com/"`；如需预配局域网管理员口令，可附加 `-AdminPassword "你的口令"`。
+
+#### C. 发布新版本与网页「一键更新」
+
+1. **发布新版本**（二选一）：
+   - **GitHub Releases 自动发布**：修改 `quzimu/__init__.py` 中的 `__version__` 后打 tag 推送（`git tag v1.0.1 && git push origin v1.0.1`），`.github/workflows/release.yml` 会自动跑单测并发布 `< 1 MB` 的 `quzimu-app-v1.0.1.zip` 与 `latest.json`。
+   - **本地打包离线更新包 / 内网共享源**：运行 `powershell -NoProfile -ExecutionPolicy Bypass -File tools/build_release.ps1 -Notes "本次更新说明"`，生成 `dist/releases/quzimu-app-v*.zip` 与 `latest.json`。
+2. **在网页内一键更新**：
+   - 进入左侧 **「团队队列监控」→「局域网服务端与一键更新」** 面板（服务器本机 `127.0.0.1` 访问免密；局域网其他电脑需点击「管理员解锁」输入管理口令）。
+   - 点击 **「检查更新」→「一键更新并重启」**，或点击 **「上传离线更新包 (.zip)」**；如遇同事正在处理视频，系统会自动等待当前任务完成后平滑切换并重启，启动失败会自动回滚到上一版本。
+   - 在 **「更新源配置」** 中可随时配置 GitHub 镜像加速前缀、自定义 `latest.json` URL 或公司局域网共享路径（如 `\\192.168.1.10\share\quzimu\latest.json`）。
 
 ---
 

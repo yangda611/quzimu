@@ -6,13 +6,15 @@ import shutil
 import signal
 import subprocess
 import sys
+import threading
 import time
 from contextlib import contextmanager
 from pathlib import Path
 from urllib.parse import urlsplit
 
 
-ROOT = Path(__file__).resolve().parent.parent
+CODE_ROOT = Path(__file__).resolve().parent.parent
+ROOT = Path(os.getenv("QUZIMU_HOME", "")).resolve() if os.getenv("QUZIMU_HOME", "").strip() else CODE_ROOT
 MAX_BYTES = 256 * 1024**2
 MAX_PIXELS = 2_211_840
 
@@ -79,6 +81,9 @@ def tool(name):
     found = shutil.which(name)
     if found:
         return found
+    direct = ROOT / ".runtime" / "ffmpeg" / "bin" / f"{name}.exe"
+    if direct.is_file():
+        return str(direct)
     candidates = sorted((ROOT / ".runtime" / "ffmpeg").glob(f"*/bin/{name}.exe"), reverse=True)
     return str(candidates[0]) if candidates else None
 
@@ -171,6 +176,50 @@ def wait_for_process(proc, timeout, check, message):
                 raise MediaError(message) from None
 
 
+_NVENC_LOCK = threading.Lock()
+_NVENC_AVAILABLE = None
+
+
+def nvenc_available():
+    global _NVENC_AVAILABLE
+    if os.getenv("QUZIMU_NVENC", "1").strip().lower() in ("0", "false", "no"):
+        return False
+    with _NVENC_LOCK:
+        if _NVENC_AVAILABLE is not None:
+            return _NVENC_AVAILABLE
+        exe = tool("ffmpeg")
+        if not exe:
+            _NVENC_AVAILABLE = False
+            return False
+        try:
+            res = subprocess.run(
+                [
+                    exe, "-v", "error", "-nostdin",
+                    "-f", "lavfi", "-i", "color=c=black:s=256x256:r=30:d=0.1",
+                    "-frames:v", "1", "-c:v", "h264_nvenc", "-preset", "p4",
+                    "-pix_fmt", "yuv420p", "-f", "null", "-",
+                ],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=10,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+            _NVENC_AVAILABLE = (res.returncode == 0)
+        except (OSError, subprocess.SubprocessError):
+            _NVENC_AVAILABLE = False
+        return _NVENC_AVAILABLE
+
+
+def h264_encode_args(width, height, *, crf=17, preset="fast", allow_nvenc=True):
+    if allow_nvenc and width >= 256 and height >= 256 and nvenc_available():
+        return [
+            "-c:v", "h264_nvenc", "-preset", "p4", "-rc", "vbr",
+            "-cq", str(crf + 1), "-b:v", "0", "-pix_fmt", "yuv420p",
+        ]
+    return ["-c:v", "libx264", "-preset", preset, "-crf", str(crf), "-pix_fmt", "yuv420p"]
+
+
 def validate_media(path, check=lambda: None):
     check()
     info = probe(path)
@@ -178,7 +227,7 @@ def validate_media(path, check=lambda: None):
     if not exe:
         raise MediaError("FFmpeg is not installed. Run tools/setup.ps1.")
     command = [
-        exe, "-v", "error", "-xerror", "-nostdin", "-err_detect", "explode", "-threads", "2",
+        exe, "-v", "error", "-xerror", "-nostdin", "-err_detect", "explode", "-threads", "0",
         "-protocol_whitelist", "file", "-i", str(path), "-map", "0:V:0", "-map", "0:a:0?",
         "-f", "null", "-",
     ]

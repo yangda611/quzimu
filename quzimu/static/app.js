@@ -25,6 +25,7 @@ const icons = {
   users: '<path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M22 21v-2a4 4 0 0 0-3-3.87M16 3.13a4 4 0 0 1 0 7.75"/>',
   edit: '<path d="M17 3a2.85 2.83 0 1 1 4 4L7.5 20.5 2 22l1.5-5.5Z"/>',
   refresh: '<path d="M3 12a9 9 0 0 1 9-9 9.75 9.75 0 0 1 6.74 2.74L21 8"/><path d="M21 3v5h-5"/><path d="M21 12a9 9 0 0 1-9 9 9.75 9.75 0 0 1-6.74-2.74L3 16"/><path d="M8 16H3v5"/>',
+  cpu: '<rect x="4" y="4" width="16" height="16" rx="2"/><rect x="9" y="9" width="6" height="6"/><path d="M15 2v2M15 20v2M2 15h2M2 9h2M20 15h2M20 9h2M9 2v2M9 20v2"/>',
 };
 
 const VIEW_META = {
@@ -48,6 +49,9 @@ let cudaReady = false;
 let currentProfile = null;
 let allProfiles = [];
 let statusData = null;
+let updateData = null;
+let restartingForUpdate = false;
+let currentAppVersion = "";
 let jobs = [];
 let jobsSignature = "";
 let refreshing = false;
@@ -277,6 +281,7 @@ function switchView(view) {
   $("view-title").textContent = title;
   $("view-subtitle").textContent = sub;
   renderActiveView();
+  if (view === "team") refreshUpdateStatus();
 }
 
 function renderActiveView() {
@@ -670,8 +675,278 @@ function renderDedupView() {
   host.replaceChildren(frag);
 }
 
-/* ===== View 5: Team & Queue Monitor ===== */
+/* ===== View 5: Team & Queue Monitor + GPU Concurrency ===== */
+function renderGpuControlPanel() {
+  const cuda = statusData?.cuda || {};
+  const conc = statusData?.concurrency || {
+    mode: "auto", manual_concurrency: 1, pipeline_overlap: true,
+    recommended_gpu: 1, effective_gpu_limit: 1, effective_pipeline_limit: 2,
+    active_gpu: 0, active_pipeline: 0, dedup_workers: 2,
+  };
+  $("gpu-card-name").textContent = cuda.device || "GPU 显存与算力监测";
+  $("gpu-card-engine").textContent = cuda.ready
+    ? `${cuda.engine || "CUDA 引擎"} · 按显存动态评估安全并发`
+    : "CUDA 推理引擎当前未就绪";
+  $("gpu-rec-badge").textContent = `硬件推荐并发 ${conc.recommended_gpu}`;
+
+  const totalMb = cuda.total_mb || 0;
+  const usedMb = cuda.used_mb || 0;
+  const freeMb = cuda.free_mb || 0;
+  if (totalMb > 0) {
+    const pct = Math.min(100, Math.round((usedMb / totalMb) * 100));
+    $("vram-text").textContent = `${(usedMb / 1024).toFixed(1)} / ${(totalMb / 1024).toFixed(1)} GB (${pct}%)`;
+    $("vram-free-text").textContent = `实时空闲显存 ${(freeMb / 1024).toFixed(1)} GB`;
+    const bar = $("vram-fill");
+    bar.style.width = `${pct}%`;
+    bar.className = `vram-fill ${pct >= 85 ? "danger" : pct >= 65 ? "warn" : ""}`;
+  } else {
+    $("vram-text").textContent = cuda.ready ? "显存信息读取中" : "无可用 GPU";
+    $("vram-free-text").textContent = "空闲显存 --";
+    $("vram-fill").style.width = "0%";
+  }
+  $("gpu-slots-text").textContent = `GPU 推理 ${conc.active_gpu}/${conc.effective_gpu_limit} · 流水线 ${conc.active_pipeline}/${conc.effective_pipeline_limit}`;
+
+  $("conc-mode-group").querySelectorAll("button[data-mode]").forEach((btn) => {
+    btn.classList.toggle("active", btn.dataset.mode === conc.mode);
+  });
+  $("conc-manual-row").hidden = conc.mode !== "manual";
+  $("conc-manual-group").querySelectorAll("button[data-val]").forEach((btn) => {
+    btn.classList.toggle("active", Number(btn.dataset.val) === conc.manual_concurrency);
+  });
+  const warn = $("conc-oom-warn");
+  if (conc.mode === "manual" && conc.manual_concurrency > conc.recommended_gpu) {
+    warn.hidden = false;
+    const totalGb = totalMb ? `${(totalMb / 1024).toFixed(0)} GB` : "当前";
+    warn.textContent = `提示：${totalGb} 显存推荐 GPU 并发为 ${conc.recommended_gpu}，手动设为 ${conc.manual_concurrency} 可能触发显存溢出 (CUDA OOM)。`;
+  } else {
+    warn.hidden = true;
+  }
+  $("conc-overlap-toggle").checked = Boolean(conc.pipeline_overlap);
+  $("conc-dedup-group").querySelectorAll("button[data-val]").forEach((btn) => {
+    btn.classList.toggle("active", Number(btn.dataset.val) === conc.dedup_workers);
+  });
+}
+
+async function patchConcurrency(patch) {
+  try {
+    const res = await sendJson("PATCH", "/api/system/concurrency", patch);
+    if (statusData) {
+      statusData.concurrency = res.concurrency;
+      statusData.cuda = res.cuda;
+    }
+    await refreshStatus();
+    toast("动态并发策略已更新并立即生效", "success");
+  } catch (err) {
+    toast(err.message, "error");
+  }
+}
+
+function copyText(text) {
+  if (navigator.clipboard && window.isSecureContext) {
+    return navigator.clipboard.writeText(text);
+  }
+  return new Promise((resolve, reject) => {
+    const ta = document.createElement("textarea");
+    ta.value = text;
+    ta.style.position = "fixed";
+    ta.style.opacity = "0";
+    document.body.appendChild(ta);
+    ta.focus();
+    ta.select();
+    try {
+      const ok = document.execCommand("copy");
+      ta.remove();
+      ok ? resolve() : reject(new Error("复制失败"));
+    } catch (err) {
+      ta.remove();
+      reject(err);
+    }
+  });
+}
+
+function renderServerUpdatePanel() {
+  const data = updateData;
+  if (!data) return;
+
+  const ver = data.version || statusData?.version || "1.0.0";
+  const modeText = data.supervised ? "守护托管模式（支持一键热更新与自动回滚）" : "手动启动模式（请用「启动去字幕服务端.bat」启用自动重启）";
+  $("server-version-meta").textContent = `当前版本 v${ver} · ${modeText}`;
+  $("rail-version-text").textContent = `v${ver}`;
+
+  const urls = Array.isArray(data.lan_urls) && data.lan_urls.length
+    ? data.lan_urls
+    : [`http://${window.location.hostname}:${data.port || window.location.port || 8765}`];
+  const urlsBox = $("lan-urls-list");
+  urlsBox.replaceChildren();
+  for (const url of urls) {
+    urlsBox.append(el("code", "lan-url-chip", url));
+  }
+  $("btn-copy-lan-url").dataset.url = urls[0] || window.location.origin;
+
+  const admin = data.admin || {is_local: false, is_admin: false, password_configured: false, env_password_locked: false};
+  const pill = $("admin-status-pill");
+  if (admin.is_local) {
+    pill.textContent = "本机管理员（免密）";
+    pill.className = "admin-pill authorized";
+  } else if (admin.is_admin) {
+    pill.textContent = "已解锁管理员";
+    pill.className = "admin-pill authorized";
+  } else {
+    pill.textContent = "局域网访客（仅查看）";
+    pill.className = "admin-pill";
+  }
+  $("btn-admin-unlock").hidden = admin.is_admin;
+  $("btn-admin-password").hidden = !admin.is_admin || admin.env_password_locked;
+  $("btn-admin-password").textContent = admin.password_configured ? "修改局域网口令" : "设置局域网口令";
+  $("btn-admin-logout").hidden = admin.is_local || !admin.is_admin;
+
+  $("update-admin-wrap").hidden = !admin.is_admin;
+  $("update-guest-hint").hidden = admin.is_admin;
+
+  const last = data.last_result;
+  const lastBanner = $("update-last-banner");
+  if (last && last.message) {
+    lastBanner.hidden = false;
+    lastBanner.textContent = last.message;
+    lastBanner.className = `update-notice ${last.status === "updated" ? "success" : last.status === "rolled_back" ? "warn" : "error"}`;
+  } else {
+    lastBanner.hidden = true;
+  }
+
+  if (admin.is_admin && data.config) {
+    const cfg = data.config;
+    const form = $("update-config-form");
+    if (form.hidden) {
+      $("cfg-github-repo").value = cfg.github_repo || "";
+      $("cfg-github-proxy").value = cfg.github_proxy || "";
+      $("cfg-manifest-url").value = cfg.manifest_url || "";
+      $("cfg-pypi-index").value = cfg.pypi_index || "";
+    }
+  }
+
+  const box = $("update-result-box");
+  const pending = data.pending;
+  const latest = data.latest;
+  if (pending && (pending.state === "draining" || pending.state === "restarting" || pending.state === "staged_manual")) {
+    box.hidden = false;
+    box.className = "update-result-box has-update";
+    if (pending.state === "draining") {
+      $("update-result-title").textContent = `准备升级至 v${pending.target_version || ver}（等待当前任务完成）`;
+      $("update-result-meta").textContent = `当前仍有 ${data.running_jobs || 0} 个任务运行中，已暂停接收新任务，完成后将自动切换并重启。`;
+      $("btn-apply-update").hidden = true;
+      $("btn-force-update").hidden = false;
+      $("btn-cancel-update").hidden = false;
+    } else if (pending.state === "restarting") {
+      $("update-result-title").textContent = `正在切换至 v${pending.target_version || ver} 并重启…`;
+      $("update-result-meta").textContent = "服务正在重启，页面将在恢复后自动刷新。";
+      $("btn-apply-update").hidden = true;
+      $("btn-force-update").hidden = true;
+      $("btn-cancel-update").hidden = true;
+    } else {
+      $("update-result-title").textContent = `已暂存 v${pending.target_version}`;
+      $("update-result-meta").textContent = "当前未运行在守护托管模式下，请使用「启动去字幕服务端.bat」启动以支持一键热重启。";
+      $("btn-apply-update").hidden = true;
+      $("btn-force-update").hidden = true;
+      $("btn-cancel-update").hidden = false;
+    }
+    $("update-result-notes").hidden = true;
+  } else if (latest) {
+    box.hidden = false;
+    box.className = `update-result-box ${latest.has_update ? "has-update" : ""}`;
+    if (latest.has_update) {
+      $("update-result-title").textContent = `发现新版本 v${latest.version}`;
+      $("update-result-meta").textContent = `当前版本 v${ver} · 来源：${latest.source === "manifest" ? "自定义更新源" : latest.repo || "GitHub Releases"}${latest.published_at ? ` · 发布于 ${latest.published_at.slice(0, 10)}` : ""}`;
+      $("btn-apply-update").hidden = false;
+      $("btn-apply-update").textContent = "一键更新并重启";
+    } else {
+      $("update-result-title").textContent = `当前已是最新版本（v${ver}）`;
+      $("update-result-meta").textContent = `远端最新版本：v${latest.version}（无需更新，也可手动重新部署）`;
+      $("btn-apply-update").hidden = false;
+      $("btn-apply-update").textContent = "重新安装此版本";
+    }
+    $("btn-force-update").hidden = true;
+    $("btn-cancel-update").hidden = true;
+    if (latest.notes) {
+      $("update-result-notes").hidden = false;
+      $("update-result-notes").textContent = latest.notes;
+    } else {
+      $("update-result-notes").hidden = true;
+    }
+  } else {
+    box.hidden = true;
+  }
+}
+
+async function refreshUpdateStatus() {
+  try {
+    updateData = await api("/api/system/update");
+    if (activeView === "team") renderServerUpdatePanel();
+  } catch {}
+}
+
+function beginReconnectWatch(targetVersion) {
+  if (restartingForUpdate) return;
+  restartingForUpdate = true;
+  const banner = $("maintenance-banner");
+  banner.hidden = false;
+  banner.textContent = targetVersion
+    ? `服务端正在升级至 v${targetVersion} 并重启，请稍候，恢复后页面将自动刷新…`
+    : "服务端正在重启，请稍候，恢复后页面将自动刷新…";
+
+  let sawDisconnect = false;
+  const startedAt = Date.now();
+  const timer = setInterval(async () => {
+    try {
+      const resp = await fetch("/api/health", {cache: "no-store"});
+      if (resp.ok) {
+        const info = await resp.json();
+        const versionChanged = currentAppVersion && info.version && info.version !== currentAppVersion;
+        if (info.ok && (sawDisconnect || versionChanged || Date.now() - startedAt > 5000)) {
+          clearInterval(timer);
+          window.location.reload();
+        }
+      } else {
+        sawDisconnect = true;
+      }
+    } catch {
+      sawDisconnect = true;
+    }
+  }, 1200);
+}
+
+function uploadUpdateZip(file) {
+  if (!file) return;
+  if (!file.name.toLowerCase().endsWith(".zip")) {
+    toast("请选择 .zip 格式的更新包", "error");
+    return;
+  }
+  const btn = $("btn-upload-update");
+  btn.disabled = true;
+  toast(`正在上传并校验更新包：${file.name}…`, "info");
+  const xhr = new XMLHttpRequest();
+  xhr.open("POST", `/api/system/update/upload?name=${encodeURIComponent(file.name)}`);
+  xhr.addEventListener("load", async () => {
+    btn.disabled = false;
+    let body = {};
+    try { body = JSON.parse(xhr.responseText); } catch {}
+    if (xhr.status >= 200 && xhr.status < 300) {
+      toast(body.message || "更新包已生效", "success");
+      await refreshUpdateStatus();
+      if (body.status === "restarting") beginReconnectWatch(body.target_version);
+    } else {
+      toast(chinese(body.detail || `上传失败（${xhr.status}）`), "error");
+    }
+  });
+  xhr.addEventListener("error", () => {
+    btn.disabled = false;
+    toast("网络异常，更新包上传中断。", "error");
+  });
+  xhr.send(file);
+}
+
 function renderTeamView() {
+  renderGpuControlPanel();
+  renderServerUpdatePanel();
   const team = statusData?.team;
   if (!team) return;
   $("team-today-done").textContent = String(team.today_done || 0);
@@ -769,18 +1044,44 @@ async function refreshStatus() {
   try {
     const info = await api("/api/status");
     statusData = info;
+    if (info.version) {
+      if (!currentAppVersion) currentAppVersion = info.version;
+      $("rail-version-text").textContent = `v${info.version}`;
+    }
+    const maint = $("maintenance-banner");
+    if (!restartingForUpdate) {
+      if (info.draining) {
+        const targetVer = info.pending_update?.target_version;
+        maint.hidden = false;
+        maint.textContent = targetVer
+          ? `服务端即将升级至 v${targetVer}（正在等待当前任务完成后自动重启，期间暂不开始新排队任务）。`
+          : "服务端即将重启维护，正在等待当前任务完成…";
+      } else {
+        maint.hidden = true;
+      }
+    }
     cudaReady = Boolean(info.cuda?.ready);
     $("device-title").textContent = cudaReady
       ? (info.subtitle_detector?.ready ? "CUDA 可用" : "字幕检测未就绪")
       : "CUDA 未就绪";
     $("device-detail").textContent = info.cuda?.device || "去字幕修复暂不可用";
     $("device-dot").className = `dot ${cudaReady ? "ready" : "offline"}`;
+    const totalMb = info.cuda?.total_mb || 0;
+    const usedMb = info.cuda?.used_mb || 0;
+    $("device-vram").textContent = totalMb > 0
+      ? `显存 ${(usedMb / 1024).toFixed(1)} / ${(totalMb / 1024).toFixed(1)} GB`
+      : "";
 
     const ch = info.team?.channels || {};
+    const conc = info.concurrency || {};
     const repCh = ch.repair || {running: 0, queued: 0, workers: 1};
     const dedCh = ch.dedup || {running: 0, queued: 0, workers: 2};
     const srcCh = ch.source || {running: 0, queued: 0, workers: 2};
-    $("mini-gpu").textContent = `GPU 去字幕 ${repCh.running}/${repCh.workers}${repCh.queued ? ` (+${repCh.queued})` : ""}`;
+    const gpuLim = conc.effective_gpu_limit || 1;
+    const pipeLim = conc.effective_pipeline_limit || repCh.workers;
+    $("mini-gpu").textContent = conc.pipeline_overlap
+      ? `GPU ${conc.active_gpu ?? repCh.running}/${gpuLim} · 流水线 ${pipeLim}`
+      : `GPU 去字幕 ${repCh.running}/${gpuLim}${repCh.queued ? ` (+${repCh.queued})` : ""}`;
     $("mini-cpu").textContent = `CPU 去重 ${dedCh.running}/${dedCh.workers}${dedCh.queued ? ` (+${dedCh.queued})` : ""}`;
 
     const totalGlobalActive = repCh.running + repCh.queued + dedCh.running + dedCh.queued + srcCh.running + srcCh.queued;
@@ -798,10 +1099,16 @@ async function refreshStatus() {
       if (!parts.length) parts.push(`下载 ${srcCh.running + srcCh.queued}进行中`);
       $("global-queue-text").textContent = parts.join(" · ");
     }
-    if (activeView === "team") renderTeamView();
+    if (activeView === "team") {
+      renderTeamView();
+      refreshUpdateStatus();
+    }
   } catch {
     $("device-title").textContent = "服务未连接";
     $("device-dot").className = "dot offline";
+    if (statusData?.draining && !restartingForUpdate) {
+      beginReconnectWatch(statusData?.pending_update?.target_version);
+    }
   }
 }
 
@@ -1173,9 +1480,206 @@ document.querySelectorAll("[data-jump]").forEach((btn) => {
   btn.addEventListener("click", () => switchView(btn.dataset.jump));
 });
 $("global-queue-pill").addEventListener("click", () => switchView("team"));
+$("rail-version-btn").addEventListener("click", () => {
+  switchView("team");
+  refreshUpdateStatus();
+  setTimeout(() => $("server-update-panel")?.scrollIntoView({behavior: "smooth", block: "start"}), 60);
+});
 $("profile-chip").addEventListener("click", openProfileDialog);
+
+// Server Admin & One-Click Update Controls
+$("btn-copy-lan-url").addEventListener("click", async (e) => {
+  const url = e.currentTarget.dataset.url || window.location.origin;
+  try {
+    await copyText(url);
+    toast(`已复制局域网访问地址：${url}`, "success");
+  } catch {
+    toast(`请手动复制：${url}`, "info");
+  }
+});
+
+$("btn-admin-unlock").addEventListener("click", () => {
+  $("admin-unlock-input").value = "";
+  $("admin-unlock-dialog").showModal();
+  $("admin-unlock-input").focus();
+});
+$("close-admin-unlock").addEventListener("click", () => $("admin-unlock-dialog").close());
+$("cancel-admin-unlock").addEventListener("click", () => $("admin-unlock-dialog").close());
+$("admin-unlock-form").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const btn = e.currentTarget.querySelector("button[type=submit]");
+  btn.disabled = true;
+  try {
+    updateData = await sendJson("POST", "/api/system/admin/unlock", {password: $("admin-unlock-input").value});
+    $("admin-unlock-dialog").close();
+    renderServerUpdatePanel();
+    toast("管理员权限已解锁", "success");
+  } catch (err) {
+    toast(err.message, "error");
+  } finally {
+    btn.disabled = false;
+  }
+});
+
+$("btn-admin-logout").addEventListener("click", async () => {
+  try {
+    await sendJson("POST", "/api/system/admin/logout", {});
+    await refreshUpdateStatus();
+    toast("已退出管理员模式", "info");
+  } catch (err) {
+    toast(err.message, "error");
+  }
+});
+
+$("btn-admin-password").addEventListener("click", () => {
+  $("admin-password-input").value = "";
+  $("admin-password-dialog").showModal();
+  $("admin-password-input").focus();
+});
+$("close-admin-password").addEventListener("click", () => $("admin-password-dialog").close());
+$("cancel-admin-password").addEventListener("click", () => $("admin-password-dialog").close());
+$("admin-password-form").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const btn = e.currentTarget.querySelector("button[type=submit]");
+  btn.disabled = true;
+  try {
+    const pw = $("admin-password-input").value.trim();
+    updateData = await sendJson("POST", "/api/system/admin/password", {password: pw});
+    $("admin-password-dialog").close();
+    renderServerUpdatePanel();
+    toast(pw ? "局域网管理口令已更新" : "已清空管理口令（仅限服务器本机管理）", "success");
+  } catch (err) {
+    toast(err.message, "error");
+  } finally {
+    btn.disabled = false;
+  }
+});
+
+$("btn-toggle-update-cfg").addEventListener("click", () => {
+  const form = $("update-config-form");
+  const opening = form.hidden;
+  form.hidden = !opening;
+  if (opening && updateData?.config) {
+    $("cfg-github-repo").value = updateData.config.github_repo || "";
+    $("cfg-github-proxy").value = updateData.config.github_proxy || "";
+    $("cfg-manifest-url").value = updateData.config.manifest_url || "";
+    $("cfg-pypi-index").value = updateData.config.pypi_index || "";
+  }
+});
+
+$("update-config-form").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const btn = e.currentTarget.querySelector("button[type=submit]");
+  btn.disabled = true;
+  try {
+    const res = await sendJson("PATCH", "/api/system/update/config", {
+      github_repo: $("cfg-github-repo").value.trim(),
+      github_proxy: $("cfg-github-proxy").value.trim(),
+      manifest_url: $("cfg-manifest-url").value.trim(),
+      pypi_index: $("cfg-pypi-index").value.trim(),
+    });
+    if (updateData) updateData.config = res.config;
+    $("update-config-form").hidden = true;
+    toast("更新源配置已保存", "success");
+  } catch (err) {
+    toast(err.message, "error");
+  } finally {
+    btn.disabled = false;
+  }
+});
+
+$("btn-check-update").addEventListener("click", async (e) => {
+  const btn = e.currentTarget;
+  btn.disabled = true;
+  try {
+    const res = await sendJson("POST", "/api/system/update/check", {});
+    if (updateData) updateData.latest = res.latest;
+    else await refreshUpdateStatus();
+    renderServerUpdatePanel();
+    toast(res.latest?.has_update ? `发现新版本 v${res.latest.version}` : "当前已是最新版本", "success");
+  } catch (err) {
+    toast(err.message, "error");
+  } finally {
+    btn.disabled = false;
+  }
+});
+
+async function runApplyUpdate(force = false) {
+  const btn = force ? $("btn-force-update") : $("btn-apply-update");
+  btn.disabled = true;
+  try {
+    toast("正在下载并校验更新包，请稍候…", "info");
+    const res = await sendJson("POST", "/api/system/update/apply", {force});
+    toast(res.message || "更新已提交", "success");
+    await refreshUpdateStatus();
+    if (res.status === "restarting") beginReconnectWatch(res.target_version);
+  } catch (err) {
+    toast(err.message, "error");
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+$("btn-apply-update").addEventListener("click", () => runApplyUpdate(false));
+$("btn-force-update").addEventListener("click", () => runApplyUpdate(true));
+
+$("btn-cancel-update").addEventListener("click", async (e) => {
+  const btn = e.currentTarget;
+  btn.disabled = true;
+  try {
+    await sendJson("POST", "/api/system/update/cancel", {});
+    await Promise.all([refreshStatus(), refreshUpdateStatus()]);
+    toast("已取消待执行的升级并恢复队列接单", "info");
+  } catch (err) {
+    toast(err.message, "error");
+  } finally {
+    btn.disabled = false;
+  }
+});
+
+$("btn-upload-update").addEventListener("click", () => $("update-zip-file").click());
+$("update-zip-file").addEventListener("change", (e) => {
+  const file = e.target.files?.[0];
+  e.target.value = "";
+  if (file) uploadUpdateZip(file);
+});
+
+$("btn-restart-server").addEventListener("click", async (e) => {
+  const btn = e.currentTarget;
+  btn.disabled = true;
+  try {
+    const res = await sendJson("POST", "/api/system/restart", {force: false});
+    toast(res.message || "正在重启服务", "success");
+    await refreshUpdateStatus();
+    if (res.status === "restarting") beginReconnectWatch("");
+  } catch (err) {
+    toast(err.message, "error");
+  } finally {
+    btn.disabled = false;
+  }
+});
 $("team-open-picker").addEventListener("click", openProfileDialog);
 $("close-profile-dialog").addEventListener("click", () => $("profile-dialog").close());
+
+// Dynamic GPU & CPU Concurrency hot-reload controls
+$("conc-mode-group").addEventListener("click", (e) => {
+  const btn = e.target.closest("button[data-mode]");
+  if (!btn) return;
+  patchConcurrency({mode: btn.dataset.mode});
+});
+$("conc-manual-group").addEventListener("click", (e) => {
+  const btn = e.target.closest("button[data-val]");
+  if (!btn) return;
+  patchConcurrency({mode: "manual", manual_concurrency: Number(btn.dataset.val)});
+});
+$("conc-overlap-toggle").addEventListener("change", (e) => {
+  patchConcurrency({pipeline_overlap: e.currentTarget.checked});
+});
+$("conc-dedup-group").addEventListener("click", (e) => {
+  const btn = e.target.closest("button[data-val]");
+  if (!btn) return;
+  patchConcurrency({dedup_workers: Number(btn.dataset.val)});
+});
 
 $("profile-create-form").addEventListener("submit", async (e) => {
   e.preventDefault();
@@ -1476,5 +1980,6 @@ loadProfiles(true);
 loadDedupPresets();
 refresh();
 refreshStatus();
+refreshUpdateStatus();
 setInterval(refresh, 1800);
 setInterval(refreshStatus, 3200);

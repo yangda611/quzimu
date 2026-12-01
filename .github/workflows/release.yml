@@ -1,0 +1,53 @@
+name: Build & Publish Quzimu Update Package
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (e.g. v1.0.1)"
+        required: true
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install lightweight test dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install fastapi uvicorn httpx opencv-python-headless Pillow pydantic
+
+      - name: Run unit tests
+        run: python -m unittest discover -s tests -v
+
+      - name: Build lightweight update package (< 1 MB)
+        shell: pwsh
+        run: |
+          $tag = "${{ github.event.inputs.tag }}"
+          if (-not $tag) { $tag = "${{ github.ref_name }}" }
+          $ver = $tag.TrimStart('v', 'V')
+          $baseUrl = "https://github.com/${{ github.repository }}/releases/download/$tag"
+          ./tools/build_release.ps1 -Version $ver -DownloadBaseUrl $baseUrl -Notes "Automated release $tag"
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ github.event.inputs.tag || github.ref_name }}
+          generate_release_notes: true
+          files: |
+            dist/releases/quzimu-app-v*.zip
+            dist/releases/quzimu-app-v*.zip.sha256
+            dist/releases/latest.json

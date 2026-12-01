@@ -57,6 +57,10 @@ class Store:
                     created REAL NOT NULL,
                     last_seen REAL NOT NULL
                 );
+                CREATE TABLE IF NOT EXISTS settings (
+                    key TEXT PRIMARY KEY,
+                    value TEXT NOT NULL
+                );
             """)
             columns = {row["name"] for row in db.execute("PRAGMA table_info(jobs)").fetchall()}
             if "note" not in columns:
@@ -89,6 +93,18 @@ class Store:
         if not cleaned or len(cleaned) > 24:
             raise Rejected(422, "请输入 1~24 个字符的成员姓名。")
         return cleaned
+
+    def get_setting(self, key, default=None):
+        with closing(self.connect()) as db:
+            row = db.execute("SELECT value FROM settings WHERE key=?", (key,)).fetchone()
+            return json.loads(row["value"]) if row is not None else default
+
+    def set_setting(self, key, value):
+        with self.write() as db:
+            db.execute(
+                "INSERT OR REPLACE INTO settings(key, value) VALUES (?, ?)",
+                (key, json.dumps(value)),
+            )
 
     def get_profile(self, profile_id):
         with closing(self.connect()) as db:
@@ -305,7 +321,8 @@ class Store:
                     job["dedup_count"] = dedup_counts.get(job["id"], 0)
             return rows
 
-    def team_monitor(self, current_owner=None):
+    def team_monitor(self, current_owner=None, worker_caps=None):
+        caps = worker_caps or {}
         with closing(self.connect()) as db:
             profiles = {
                 row["id"]: dict(row)
@@ -313,7 +330,8 @@ class Store:
             }
             ranks = self._queue_ranks(db)
             channels = {}
-            for kind, capacity_workers in (("source", 2), ("repair", 1), ("dedup", 2)):
+            for kind, default_workers in (("source", 2), ("repair", 1), ("dedup", 2)):
+                capacity_workers = caps.get(kind, default_workers)
                 active_rows = db.execute(
                     "SELECT id, owner, kind, state, progress, created FROM jobs "
                     "WHERE kind=? AND state IN ('running', 'queued') ORDER BY CASE state WHEN 'running' THEN 0 ELSE 1 END, seq ASC",

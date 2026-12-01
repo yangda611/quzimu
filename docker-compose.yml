@@ -11,6 +11,8 @@ services:
       QUZIMU_HOST: "0.0.0.0"
       QUZIMU_PORT: "8765"
       QUZIMU_DATA: "/app/data"
+      QUZIMU_REPAIR_WORKERS: "auto"
+      QUZIMU_PIPELINE_OVERLAP: "1"
       QUZIMU_DEDUP_WORKERS: "2"
       PYTORCH_CUDA_ALLOC_CONF: "expandable_segments:True"
     volumes:

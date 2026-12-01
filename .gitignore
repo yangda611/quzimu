@@ -1,6 +1,9 @@
 .venv/
 .runtime/
 data/
+dist/
+app/
+server.env
 __pycache__/
 *.py[cod]
 .pytest_cache/

@@ -254,6 +254,117 @@ class MediaTests(unittest.TestCase):
         self.assertIn("-colorspace", args)
         self.assertIn("bt709", args)
 
+    @unittest.skipUnless((ROOT / ".runtime/ocr/ch_PP-OCRv4_det_mobile.onnx").is_file(), "OCR model is not installed")
+    def test_region_masks_matches_onset_offset_boundaries_with_stride_sampling(self):
+        from quzimu.repair import SubtitleDetector
+
+        detector = SubtitleDetector()
+        frames = []
+        for idx in range(10):
+            frame = np.full((720, 1280, 3), 85, np.uint8)
+            if 2 <= idx <= 7:
+                text = "FIRST LINE" if idx <= 4 else "SECOND CHANGED SUBTITLE"
+                (tw, _), _ = cv2.getTextSize(text, cv2.FONT_HERSHEY_SIMPLEX, 1.0, 2)
+                for thickness, value in ((5, 10), (2, 248)):
+                    cv2.putText(frame, text, ((1280 - tw) // 2, 600), cv2.FONT_HERSHEY_SIMPLEX,
+                                1.0, (value,) * 3, thickness, cv2.LINE_AA)
+            frames.append(frame)
+        region = [{"x": .15, "y": .75, "w": .70, "h": .15}]
+        masks = detector.region_masks(frames, region, lambda: None)
+        self.assertEqual(len(masks), 10)
+        for idx in (0, 1, 8, 9):
+            self.assertFalse(masks[idx].any(), f"Frame {idx} should be unmasked")
+        for idx in range(2, 8):
+            self.assertTrue(masks[idx].any(), f"Frame {idx} should be masked")
+        # Frame 5 has wider text than frame 4; verify exact boundary change was detected.
+        self.assertGreater(np.count_nonzero(masks[5]), np.count_nonzero(masks[4]) * 1.3)
+
+    def test_h264_encode_args_respects_min_dimensions_and_env_disable(self):
+        import os
+        from unittest.mock import patch
+        from quzimu.media import h264_encode_args
+
+        self.assertIn("libx264", h264_encode_args(128, 128))
+        with patch.dict(os.environ, {"QUZIMU_NVENC": "0"}):
+            self.assertIn("libx264", h264_encode_args(1280, 720))
+
+    def test_ocr_input_size_adapts_any_aspect_ratio_within_budget(self):
+        from quzimu.repair import _ocr_input_size
+
+        max_area = 768 * 448
+        cases = (
+            (1920, 1080, 768),
+            (1280, 720, 768),
+            (720, 1280, 768),
+            (1080, 1920, 768),
+            (1080, 1080, 768),
+            (1080, 1350, 768),
+            (2560, 1080, 768),
+            (3840, 2160, 768),
+            (2160, 3840, 768),
+            (1080, 1200, 960),
+            (1920, 200, 960),
+            (160, 90, 768),
+            (32, 32, 768),
+            (32, 1920, 768),
+            (1920, 32, 960),
+        )
+        for width, height, max_w in cases:
+            with self.subTest(width=width, height=height, max_w=max_w):
+                dw, dh = _ocr_input_size(width, height, max_w=max_w, max_h=768, max_area=max_area)
+                self.assertEqual(dw % 32, 0)
+                self.assertEqual(dh % 32, 0)
+                self.assertGreaterEqual(dw, 64)
+                self.assertGreaterEqual(dh, 64)
+                self.assertLessEqual(dw, max_w)
+                self.assertLessEqual(dh, 768)
+                self.assertLessEqual(dw * dh, max_area)
+        # Verify 9:16 portrait is scaled proportionally rather than squashed to ~1:1.
+        self.assertEqual(_ocr_input_size(720, 1280, max_w=768), (448, 768))
+        self.assertEqual(_ocr_input_size(1080, 1920, max_w=768), (448, 768))
+        self.assertEqual(_ocr_input_size(1280, 720, max_w=768), (768, 448))
+        self.assertEqual(_ocr_input_size(1080, 1080, max_w=768), (576, 576))
+
+    @unittest.skipUnless((ROOT / ".runtime/ocr/ch_PP-OCRv4_det_mobile.onnx").is_file(), "OCR model is not installed")
+    def test_auto_mode_handles_portrait_and_square_videos(self):
+        from quzimu.repair import SubtitleDetector
+
+        detector = SubtitleDetector()
+        for width, height, baseline in ((720, 1280, 960), (1080, 1080, 860)):
+            detector.reset_auto_state()
+            frames = []
+            for _ in range(6):
+                frame = np.full((height, width, 3), 82, np.uint8)
+                text = "PORTRAIT CAPTION"
+                (tw, _), _ = cv2.getTextSize(text, cv2.FONT_HERSHEY_SIMPLEX, 1.0, 2)
+                for thickness, value in ((5, 10), (2, 248)):
+                    cv2.putText(frame, text, ((width - tw) // 2, baseline), cv2.FONT_HERSHEY_SIMPLEX,
+                                1.0, (value,) * 3, thickness, cv2.LINE_AA)
+                frames.append(frame)
+            masks = detector.auto_masks(frames, lambda: None)
+            self.assertEqual(len(masks), 6)
+            self.assertTrue((masks[2][baseline - 40:baseline + 15] & 2).any())
+
+    @unittest.skipUnless((ROOT / ".runtime/ocr/ch_PP-OCRv4_det_mobile.onnx").is_file(), "OCR model is not installed")
+    def test_server_ocr_falls_back_to_mobile_on_runtime_error(self):
+        from quzimu.repair import SubtitleDetector
+
+        class FailingSession:
+            def run(self, *_args, **_kwargs):
+                raise RuntimeError("simulated CUDA arena OOM")
+
+        detector = SubtitleDetector.__new__(SubtitleDetector)
+        detector.ort_sess = FailingSession()
+        detector.ort_input = "x"
+        detector.net = None
+        detector.is_server = True
+        detector._auto_bands = []
+        frame = np.full((480, 320, 3), 82, np.uint8)
+        cv2.putText(frame, "FALLBACK", (55, 320), cv2.FONT_HERSHEY_SIMPLEX, 1.0, (10, 10, 10), 5, cv2.LINE_AA)
+        cv2.putText(frame, "FALLBACK", (55, 320), cv2.FONT_HERSHEY_SIMPLEX, 1.0, (248, 248, 248), 2, cv2.LINE_AA)
+        lines = detector._lines(frame, 0, 480, max_w=768)
+        self.assertTrue(lines)
+
     @unittest.skipUnless(tool("ffmpeg") and tool("ffprobe"), "FFmpeg tools are not installed")
     def test_faststart_mp4_with_truncated_samples_is_not_published(self):
         with tempfile.TemporaryDirectory() as temp:

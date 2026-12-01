@@ -5,14 +5,16 @@ import logging
 import os
 import subprocess
 import sys
+import threading
 from collections import deque
+from contextlib import contextmanager
 from itertools import groupby, islice
 from pathlib import Path
 
 import cv2
 import numpy as np
 
-from .media import ROOT, MediaError, media_process, probe, tool, validate_media, wait_for_process
+from .media import ROOT, MediaError, h264_encode_args, media_process, probe, tool, validate_media, wait_for_process
 
 
 PINNED = {
@@ -186,19 +188,26 @@ def _detect_pill_box(frame, left, up, right, down):
     lh, lw = down - up, right - left
     if lh < 10 or lw < 24:
         return None
-    gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY).astype(np.float32)
     min_off = max(8, round(lh * .38))
     max_off = max(14, round(lh * 1.15))
     min_vis = max(10, round(lw * .18))
+    max_x_off_bound = max(14, round(max_off * 1.65))
+    cy1 = max(0, up - max_off - 2)
+    cy2 = min(h, down + max_off + 3)
+    cx1 = max(0, left - max_x_off_bound - 2)
+    cx2 = min(w, right + max_x_off_bound + 3)
+    gray = cv2.cvtColor(frame[cy1:cy2, cx1:cx2], cv2.COLOR_BGR2GRAY).astype(np.float32)
 
     def scan_h_edges(y_range, sign, is_top):
         hits = []
         max_vis = 0
+        lx1, lx2 = left - cx1, right - cx1
         for y in y_range:
             if y < 2 or y >= h - 2:
                 continue
-            out_row = gray[y - 2, left:right] if is_top else gray[y + 2, left:right]
-            in_row = gray[y + 2, left:right] if is_top else gray[y - 2, left:right]
+            ly = y - cy1
+            out_row = gray[ly - 2, lx1:lx2] if is_top else gray[ly + 2, lx1:lx2]
+            in_row = gray[ly + 2, lx1:lx2] if is_top else gray[ly - 2, lx1:lx2]
             vis = (out_row >= 22.0) if sign > 0 else (out_row <= 233.0)
             n_vis = int(vis.sum())
             max_vis = max(max_vis, n_vis)
@@ -252,14 +261,16 @@ def _detect_pill_box(frame, left, up, right, down):
         v_pad = max(pad_t, pad_b)
         max_x_off = max(14, round(v_pad * 1.65))
         min_v_vis = max(6, round((ry2 - ry1) * .30))
+        lry1, lry2 = ry1 - cy1, ry2 - cy1
 
         def best_v_edge(x_range, is_left):
             best = None
             for x in x_range:
                 if x < 2 or x >= w - 2:
                     continue
-                out_col = gray[ry1:ry2, x - 2] if is_left else gray[ry1:ry2, x + 2]
-                in_col = gray[ry1:ry2, x + 2] if is_left else gray[ry1:ry2, x - 2]
+                lx = x - cx1
+                out_col = gray[lry1:lry2, lx - 2] if is_left else gray[lry1:lry2, lx + 2]
+                in_col = gray[lry1:lry2, lx + 2] if is_left else gray[lry1:lry2, lx - 2]
                 vis = (out_col >= 22.0) if sign > 0 else (out_col <= 233.0)
                 if int(vis.sum()) < min_v_vis:
                     continue
@@ -334,6 +345,27 @@ def _auto_layout_kind(box, h, w):
     return None
 
 
+def _same_region_detections(a, b):
+    if len(a) != len(b):
+        return False
+    for (boxes_a, _, bit_a), (boxes_b, _, bit_b) in zip(a, b):
+        if bit_a != bit_b or len(boxes_a) != len(boxes_b):
+            return False
+        for ba, bb in zip(boxes_a, boxes_b):
+            tol = max(4, round((ba[3] - ba[1]) * .22))
+            if any(abs(ba[i] - bb[i]) > tol for i in range(4)):
+                return False
+    return True
+
+
+def _sample_indices(t_len):
+    step = 3 if t_len >= 6 else 2
+    pts = list(range(0, t_len, step))
+    if pts[-1] != t_len - 1:
+        pts.append(t_len - 1)
+    return pts
+
+
 def _same_auto_candidates(a, b):
     if len(a) != len(b):
         return False
@@ -350,10 +382,29 @@ def subtitle_detector_installed():
     return OCR_SERVER_PATH.is_file() or OCR_PATH.is_file()
 
 
+def _ocr_input_size(width, height, *, max_w, max_h=768, max_area=768 * 448):
+    """Compute an aspect-preserving multiple-of-32 OCR size within width, height, and pixel-area budgets."""
+    width, height = max(1, int(width)), max(1, int(height))
+    max_w = max(64, (int(max_w) // 32) * 32)
+    max_h = max(64, (int(max_h) // 32) * 32)
+    max_area = max(64 * 64, int(max_area))
+    cap_scale = min(max_w / width, max_h / height, (max_area / (width * height)) ** 0.5)
+    scale = min(320 / max(width, height), cap_scale) if max(width, height) < 320 else min(1.0, cap_scale)
+    dw = min(max_w, max(64, int((width * scale + 16) // 32) * 32))
+    dh = min(max_h, max(64, int((height * scale + 16) // 32) * 32))
+    while dw * dh > max_area and (dw > 64 or dh > 64):
+        if (dw >= dh and dw > 64) or dh <= 64:
+            dw -= 32
+        else:
+            dh -= 32
+    return dw, dh
+
+
 class SubtitleDetector:
     # PP-OCRv4 Server (GPU via onnxruntime) locates lines; falls back to mobile ONNX if absent.
     mean = np.array([.485, .456, .406], np.float32)
     std = np.array([.229, .224, .225], np.float32)
+    server_max_area = 768 * 448
 
     def __init__(self):
         self.ort_sess = None
@@ -381,7 +432,7 @@ class SubtitleDetector:
                                 "CUDAExecutionProvider",
                                 {
                                     "arena_extend_strategy": "kSameAsRequested",
-                                    "gpu_mem_limit": 640 * 1024 * 1024,
+                                    "gpu_mem_limit": 768 * 1024 * 1024,
                                 },
                             ),
                             "CPUExecutionProvider",
@@ -392,28 +443,59 @@ class SubtitleDetector:
                     return
                 except Exception:
                     pass
+            self._load_mobile_net()
+        except (OSError, ValueError, cv2.error) as error:
+            raise MediaError("The subtitle detector is unavailable. Run tools/setup.ps1.") from error
+
+    def _load_mobile_net(self):
+        if self.net is None:
             weights = OCR_PATH.read_bytes()
             if hashlib.sha256(weights).hexdigest() != OCR_DIGEST:
                 raise ValueError("Model checksum mismatch.")
             self.net = cv2.dnn.readNetFromONNX(np.frombuffer(weights, np.uint8))
-        except (OSError, ValueError, cv2.error) as error:
-            raise MediaError("The subtitle detector is unavailable. Run tools/setup.ps1.") from error
+        return self.net
+
+    def _infer_prob(self, crop, dw, dh):
+        image = cv2.resize(crop, (dw, dh))
+        normalized = ((image.astype(np.float32) / 255 - self.mean) / self.std).transpose(2, 0, 1)[None]
+        if self.ort_sess is not None:
+            try:
+                return self.ort_sess.run(None, {self.ort_input: normalized.astype(np.float32)})[0][0, 0], .25, True
+            except Exception as exc:
+                logging.warning("Server OCR GPU inference failed at %dx%d (%s); retrying with reduced size.", dw, dh, exc)
+                sdw, sdh = _ocr_input_size(
+                    crop.shape[1], crop.shape[0],
+                    max_w=dw, max_h=dh, max_area=max(64 * 64, (dw * dh) // 2),
+                )
+                if (sdw, sdh) != (dw, dh):
+                    try:
+                        small = cv2.resize(crop, (sdw, sdh))
+                        snorm = ((small.astype(np.float32) / 255 - self.mean) / self.std).transpose(2, 0, 1)[None]
+                        return self.ort_sess.run(None, {self.ort_input: snorm.astype(np.float32)})[0][0, 0], .25, True
+                    except Exception as retry_exc:
+                        logging.warning("Server OCR retry failed at %dx%d (%s); falling back to mobile OCR.", sdw, sdh, retry_exc)
+                try:
+                    net = self._load_mobile_net()
+                except (OSError, ValueError, cv2.error) as mob_exc:
+                    raise MediaError("Subtitle detection ran out of GPU memory and mobile OCR fallback is unavailable.") from mob_exc
+                mdw, mdh = _ocr_input_size(crop.shape[1], crop.shape[0], max_w=576, max_h=576, max_area=576 * 384)
+                mimg = cv2.resize(crop, (mdw, mdh))
+                mnorm = ((mimg.astype(np.float32) / 255 - self.mean) / self.std).transpose(2, 0, 1)[None]
+                net.setInput(mnorm)
+                return net.forward()[0, 0], .30, False
+        self.net.setInput(normalized)
+        return self.net.forward()[0, 0], .30, False
 
     def _lines(self, frame, top, bottom, max_w=None):
         height, width = bottom - top, frame.shape[1]
+        if height <= 0 or width <= 0:
+            return []
         if max_w is None:
             max_w = 960 if self.is_server else 576
-        dw = min(max_w, max(320, round(width / 32) * 32))
-        dh = min(768, max(64, round(height * dw / width / 32) * 32))
-        image = cv2.resize(frame[top:bottom], (dw, dh))
-        normalized = ((image.astype(np.float32) / 255 - self.mean) / self.std).transpose(2, 0, 1)[None]
-        if self.ort_sess is not None:
-            prob = self.ort_sess.run(None, {self.ort_input: normalized.astype(np.float32)})[0][0, 0]
-            thresh = .25
-        else:
-            self.net.setInput(normalized)
-            prob = self.net.forward()[0, 0]
-            thresh = .30
+        max_h = 768 if self.is_server else 576
+        max_area = self.server_max_area if self.is_server else 576 * 384
+        dw, dh = _ocr_input_size(width, height, max_w=max_w, max_h=max_h, max_area=max_area)
+        prob, thresh, used_server = self._infer_prob(frame[top:bottom], dw, dh)
         contours, _ = cv2.findContours((prob > thresh).astype(np.uint8), cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
         sx, sy = width / prob.shape[1], height / prob.shape[0]
         words = []
@@ -424,7 +506,7 @@ class SubtitleDetector:
                 y1 = top + round(y * sy)
                 x2 = round((x + w) * sx)
                 y2 = top + round((y + h) * sy)
-                if self.is_server:
+                if used_server:
                     # DBNet server probability map is tightly shrunk; unclip back to true glyph bounds.
                     unclip = max(2, round((y2 - y1) * .32))
                     x1 = max(0, x1 - unclip)
@@ -494,9 +576,7 @@ class SubtitleDetector:
         target = mask[y1:y2, x1:x2]
         target[(local != 0) & (target == 0)] = bit
 
-    def mask(self, frame, regions):
-        h, w = frame.shape[:2]
-        mask = np.zeros((h, w), np.uint8)
+    def _region_batches(self, h, w, regions):
         bands = []
         for index, seed in enumerate(regions):
             left, top = round(w * seed["x"]), round(h * seed["y"])
@@ -512,16 +592,63 @@ class SubtitleDetector:
                 batches[-1][2].append((anchor, bit))
             else:
                 batches.append([top, bottom, [(anchor, bit)]])
+        return batches
+
+    def _detect_regions_frame(self, frame, batches):
+        h = frame.shape[0]
+        found = []
         for top, bottom, anchors in batches:
             lines = self._lines(frame, top, bottom)
             for anchor, bit in anchors:
                 anchor_h = anchor[3] - anchor[1]
                 max_line_h = max(anchor_h * 1.45, h * .16)
-                accepted = {box for box in _anchored_lines(lines, anchor) if _size(box, 1) <= max_line_h}
-                protected = [line for line in lines if line not in accepted]
-                for box in sorted(accepted):
-                    self._paint_line_mask(frame, mask, box, bit, protected)
+                accepted = sorted(box for box in _anchored_lines(lines, anchor) if _size(box, 1) <= max_line_h)
+                if not accepted:
+                    continue
+                accepted_set = set(accepted)
+                protected = [line for line in lines if line not in accepted_set]
+                found.append((accepted, protected, bit))
+        return found
+
+    def mask(self, frame, regions):
+        h, w = frame.shape[:2]
+        mask = np.zeros((h, w), np.uint8)
+        batches = self._region_batches(h, w, regions)
+        for accepted, protected, bit in self._detect_regions_frame(frame, batches):
+            for box in accepted:
+                self._paint_line_mask(frame, mask, box, bit, protected)
         return mask
+
+    def region_masks(self, frames, regions, check):
+        """Detect subtitles inside user-selected regions using stride sampling with exact boundary checks."""
+        t_len = len(frames)
+        if not t_len:
+            return []
+        h, w = frames[0].shape[:2]
+        batches = self._region_batches(h, w, regions)
+        per_frame = [None] * t_len
+        pts = _sample_indices(t_len)
+        for idx in pts:
+            check()
+            per_frame[idx] = self._detect_regions_frame(frames[idx], batches)
+        for a, b in zip(pts, pts[1:]):
+            if b - a <= 1:
+                continue
+            if _same_region_detections(per_frame[a], per_frame[b]):
+                for k in range(a + 1, b):
+                    per_frame[k] = per_frame[a]
+            else:
+                for k in range(a + 1, b):
+                    check()
+                    per_frame[k] = self._detect_regions_frame(frames[k], batches)
+        masks = []
+        for frame, dets in zip(frames, per_frame):
+            mask = np.zeros((h, w), np.uint8)
+            for accepted, protected, bit in dets:
+                for box in accepted:
+                    self._paint_line_mask(frame, mask, box, bit, protected)
+            masks.append(mask)
+        return masks
 
     def auto_masks(self, frames, check):
         """Detect sharp, temporally continuous subtitles and pinned edge banners across the full frame."""
@@ -584,19 +711,21 @@ class SubtitleDetector:
             return cands
 
         per_frame = [None] * t_len
-        for idx in range(0, t_len, 2):
+        pts = _sample_indices(t_len)
+        for idx in pts:
             check()
             per_frame[idx] = detect_frame(frames[idx])
-        if per_frame[-1] is None:
-            check()
-            per_frame[-1] = detect_frame(frames[-1])
-        # Verify odd frames only where neighbors differ so onset/offset timing stays frame-exact.
-        for idx in range(1, t_len - 1, 2):
-            if _same_auto_candidates(per_frame[idx - 1], per_frame[idx + 1]):
-                per_frame[idx] = per_frame[idx - 1]
+        # Verify intermediate frames only where sample neighbors differ so onset/offset timing stays frame-exact.
+        for a, b in zip(pts, pts[1:]):
+            if b - a <= 1:
+                continue
+            if _same_auto_candidates(per_frame[a], per_frame[b]):
+                for k in range(a + 1, b):
+                    per_frame[k] = per_frame[a]
             else:
-                check()
-                per_frame[idx] = detect_frame(frames[idx])
+                for k in range(a + 1, b):
+                    check()
+                    per_frame[k] = detect_frame(frames[k])
 
         tracks = []
         for t, cands in enumerate(per_frame):
@@ -713,23 +842,55 @@ def _legacy_cuda_models_installed():
     )
 
 
+VRAM_PER_EXTRA_SLOT_MB = 4500
+
+
+def recommended_gpu_concurrency(total_mb):
+    """Return safe concurrent GPU inference slots based on total GPU VRAM (MiB)."""
+    if not total_mb or total_mb < 12000:
+        return 1
+    if total_mb < 19000:
+        return 2
+    if total_mb < 30000:
+        return 3
+    if total_mb < 44000:
+        return 4
+    return min(6, max(4, int(total_mb // 6000)))
+
+
 def cuda_status():
     if not minimax_installed() and not _legacy_cuda_models_installed():
-        return {"ready": False, "reason": "model_files"}
+        return {"ready": False, "reason": "model_files", "recommended_concurrency": 1}
     if not tool("ffmpeg") or not tool("ffprobe"):
-        return {"ready": False, "reason": "ffmpeg"}
+        return {"ready": False, "reason": "ffmpeg", "recommended_concurrency": 1}
     try:
         import torch
 
         if not torch.cuda.is_available():
-            return {"ready": False, "reason": "cuda_unavailable"}
+            return {"ready": False, "reason": "cuda_unavailable", "recommended_concurrency": 1}
+        total_mb = free_mb = used_mb = 0
+        try:
+            free_b, total_b = torch.cuda.mem_get_info(0)
+            total_mb = int(round(total_b / 1048576))
+            free_mb = int(round(free_b / 1048576))
+            used_mb = max(0, total_mb - free_mb)
+        except (RuntimeError, AttributeError):
+            try:
+                props = torch.cuda.get_device_properties(0)
+                total_mb = int(round(props.total_memory / 1048576))
+            except Exception:
+                pass
         return {
             "ready": True,
             "device": torch.cuda.get_device_name(0),
             "engine": "MiniMax-Remover CUDA" if minimax_installed() else "ProPainter + Big-LaMa CUDA",
+            "total_mb": total_mb,
+            "free_mb": free_mb,
+            "used_mb": used_mb,
+            "recommended_concurrency": recommended_gpu_concurrency(total_mb),
         }
     except (ImportError, OSError, RuntimeError):
-        return {"ready": False, "reason": "cuda_unavailable"}
+        return {"ready": False, "reason": "cuda_unavailable", "recommended_concurrency": 1}
 
 
 def _soft_blend(original, patch, core_mask, outer_mask):
@@ -1189,9 +1350,44 @@ class ProPainter:
         return outputs, altered
 
 
+class _FastWanAttnProcessor:
+    """Drop-in replacement for MiniMax-Remover AttnProcessor2_0 that computes RoPE in FP32 instead of FP64."""
+
+    def __call__(self, attn, hidden_states, rotary_emb=None, attention_mask=None, encoder_hidden_states=None):
+        import torch
+        import torch.nn.functional as F
+
+        query = attn.to_q(hidden_states)
+        key = attn.to_k(hidden_states)
+        value = attn.to_v(hidden_states)
+
+        if attn.norm_q is not None:
+            query = attn.norm_q(query)
+        if attn.norm_k is not None:
+            key = attn.norm_k(key)
+
+        query = query.unflatten(2, (attn.heads, -1)).transpose(1, 2)
+        key = key.unflatten(2, (attn.heads, -1)).transpose(1, 2)
+        value = value.unflatten(2, (attn.heads, -1)).transpose(1, 2)
+
+        if rotary_emb is not None:
+            freqs = rotary_emb if rotary_emb.dtype == torch.complex64 else rotary_emb.to(torch.complex64)
+            q_rot = torch.view_as_complex(query.float().unflatten(3, (-1, 2)))
+            k_rot = torch.view_as_complex(key.float().unflatten(3, (-1, 2)))
+            query = torch.view_as_real(q_rot * freqs).flatten(3, 4).type_as(query)
+            key = torch.view_as_real(k_rot * freqs).flatten(3, 4).type_as(key)
+
+        hidden_states = F.scaled_dot_product_attention(
+            query, key, value, attn_mask=None, dropout_p=0.0, is_causal=False
+        )
+        hidden_states = hidden_states.transpose(1, 2).flatten(2, 3).type_as(query)
+        hidden_states = attn.to_out[0](hidden_states)
+        return attn.to_out[1](hidden_states)
+
+
 class MiniMaxRemover:
     engine_name = "MiniMax-Remover CUDA"
-    steps = 12
+    steps = 6
     max_side = 640
     max_area = 640 * 384
     pad_xy = 96
@@ -1214,12 +1410,149 @@ class MiniMaxRemover:
         self.device = torch.device("cuda:0")
         self.scheduler_cls = UniPCMultistepScheduler
         self.scheduler_config = UniPCMultistepScheduler.load_config(str(MINIMAX_DIR / "scheduler"))
-        # Keep VAE and 1.3B DiT on CPU between phases so an 8GB GPU never holds both at once (~2.9 GB peak VRAM).
+        try:
+            env_steps = int(os.getenv("QUZIMU_MINIMAX_STEPS", str(self.steps)))
+            self.steps = max(4, min(20, env_steps))
+        except ValueError:
+            pass
+        self._force_offload = os.getenv("QUZIMU_MINIMAX_OFFLOAD", "0").strip().lower() in ("1", "true", "yes")
+        # Start models on CPU; keep both resident on GPU across chunks of a job when free VRAM has headroom.
         self.vae = AutoencoderKLWan.from_pretrained(str(MINIMAX_DIR / "vae"), torch_dtype=torch.float16).eval()
         self.transformer = Transformer3DModel.from_pretrained(
             str(MINIMAX_DIR / "transformer"), torch_dtype=torch.float16
         ).eval()
+        self._patch_fp32_rope()
+        self._vae_on_gpu = False
+        self._dit_on_gpu = False
+        self._latents_mean_cpu = torch.tensor(self.vae.config.latents_mean, dtype=torch.float16).view(
+            1, self.vae.config.z_dim, 1, 1, 1
+        )
+        self._latents_inv_std_cpu = (1.0 / torch.tensor(self.vae.config.latents_std, dtype=torch.float16)).view(
+            1, self.vae.config.z_dim, 1, 1, 1
+        )
+        self._latents_stats_gpu = None
         torch.set_float32_matmul_precision("high")
+
+    def _patch_fp32_rope(self):
+        """Avoid slow FP64 complex RoPE casts on consumer NVIDIA GPUs."""
+        torch = self.torch
+        rope = getattr(self.transformer, "rope", None)
+        blocks = getattr(self.transformer, "blocks", None)
+        if rope is None or not hasattr(rope, "freqs") or blocks is None:
+            return
+        if rope.freqs.dtype == torch.complex128:
+            rope.freqs = rope.freqs.to(torch.complex64)
+        proc = _FastWanAttnProcessor()
+        for block in blocks:
+            attn1 = getattr(block, "attn1", None)
+            if attn1 is not None and hasattr(attn1, "processor"):
+                attn1.processor = proc
+
+    def _move_vae(self, to_gpu):
+        if to_gpu and not self._vae_on_gpu:
+            self.vae.to(self.device)
+            self._vae_on_gpu = True
+        elif not to_gpu and self._vae_on_gpu:
+            self.vae.to("cpu")
+            self._vae_on_gpu = False
+
+    def _move_dit(self, to_gpu):
+        if to_gpu and not self._dit_on_gpu:
+            self.transformer.to(self.device)
+            self._dit_on_gpu = True
+        elif not to_gpu and self._dit_on_gpu:
+            self.transformer.to("cpu")
+            self._dit_on_gpu = False
+
+    def _latents_stats(self):
+        if self._latents_stats_gpu is None:
+            self._latents_stats_gpu = (
+                self._latents_mean_cpu.to(self.device),
+                self._latents_inv_std_cpu.to(self.device),
+            )
+        return self._latents_stats_gpu
+
+    def offload(self):
+        """Release GPU weights cleanly when a repair job finishes or VRAM becomes constrained."""
+        self._move_vae(False)
+        self._move_dit(False)
+        self._latents_stats_gpu = None
+        self.torch.cuda.empty_cache()
+
+    def _can_keep_resident(self, rw, rh, t_pad):
+        if self._force_offload:
+            return False
+        torch = self.torch
+        try:
+            free_b, _ = torch.cuda.mem_get_info(0)
+            free_mb = free_b / 1048576.0
+        except (RuntimeError, AttributeError):
+            return False
+        # Account for model weights already on GPU plus PyTorch's reusable cached blocks.
+        reusable_mb = max(0.0, (torch.cuda.memory_reserved(0) - torch.cuda.memory_allocated(0)) / 1048576.0)
+        loaded_mb = (245.0 if self._vae_on_gpu else 0.0) + (2160.0 if self._dit_on_gpu else 0.0)
+        avail_mb = free_mb + reusable_mb + loaded_mb
+        est_peak_mb = 2600.0 + (rw * rh) * (t_pad / 33.0) * 0.012
+        return avail_mb >= (est_peak_mb + 750.0)
+
+    def _run_diffusion_chunk(self, imgs_np, msks_np, t_len, t_pad, rw, rh, check, keep_resident):
+        torch = self.torch
+        imgs_t = torch.from_numpy(imgs_np).permute(3, 0, 1, 2).unsqueeze(0).to(self.device, dtype=torch.float16) / 127.5 - 1.0
+        msks_t = torch.from_numpy(msks_np).unsqueeze(0).unsqueeze(0).repeat(1, 3, 1, 1, 1).to(self.device, dtype=torch.float16)
+        masked_imgs_t = imgs_t * (1.0 - msks_t)
+
+        # Phase 1: 3D VAE encode
+        if not keep_resident:
+            self._move_dit(False)
+        self._move_vae(True)
+        latents_mean, latents_std = self._latents_stats()
+        with torch.inference_mode():
+            masked_latents = (self.vae.encode(masked_imgs_t).latent_dist.mode() - latents_mean) * latents_std
+            masks_latents = (self.vae.encode(2.0 * msks_t - 1.0).latent_dist.mode() - latents_mean) * latents_std
+        del imgs_t, msks_t, masked_imgs_t
+        if not keep_resident:
+            self._move_vae(False)
+            torch.cuda.empty_cache()
+
+        # Phase 2: 1.3B DiT denoising (no CFG)
+        check()
+        self._move_dit(True)
+        scheduler = self.scheduler_cls.from_config(self.scheduler_config)
+        scheduler.set_timesteps(self.steps, device=self.device)
+        num_latent_frames = (t_pad - 1) // 4 + 1
+        gen = torch.Generator(device=self.device).manual_seed(42)
+        latents = torch.randn(
+            (1, 16, num_latent_frames, rh // 8, rw // 8),
+            generator=gen,
+            device=self.device,
+            dtype=torch.float16,
+        )
+        with torch.inference_mode():
+            for step_t in scheduler.timesteps:
+                check()
+                inp = torch.cat([latents, masked_latents, masks_latents], dim=1)
+                noise_pred = self.transformer(hidden_states=inp, timestep=step_t.expand(1))[0]
+                latents = scheduler.step(noise_pred, step_t, latents, return_dict=False)[0]
+                del inp, noise_pred
+        del masked_latents, masks_latents, scheduler
+        if not keep_resident:
+            self._move_dit(False)
+            torch.cuda.empty_cache()
+
+        # Phase 3: 3D VAE decode
+        check()
+        self._move_vae(True)
+        with torch.inference_mode():
+            dec_latents = latents / latents_std + latents_mean
+            video = self.vae.decode(dec_latents, return_dict=False)[0]
+            if not torch.isfinite(video).all().item():
+                raise MediaError("MiniMax-Remover produced an invalid result.")
+        video_np = ((video[0, :, :t_len].clamp(-1, 1) + 1.0) * 127.5).byte().permute(1, 2, 3, 0).cpu().numpy()[:, :, :, ::-1]
+        del latents, dec_latents, video
+        if not keep_resident:
+            self._move_vae(False)
+            torch.cuda.empty_cache()
+        return video_np
 
     def inpaint_shot(self, frames, masks_bin, keep, check):
         torch = self.torch
@@ -1244,7 +1577,7 @@ class MiniMaxRemover:
         x1 = max(0, min(w - cw, cx - cw // 2))
         y2, x2 = y1 + ch, x1 + cw
 
-        # Run 1:1 native resolution whenever the subtitle crop fits within MiniMax-Remover's native 832x480 budget.
+        # Run 1:1 native resolution whenever the subtitle crop fits within MiniMax-Remover's budget.
         scale = min(1.0, self.max_side / max(ch, cw), (self.max_area / max(1, ch * cw)) ** 0.5)
         if scale < 1.0 or ch % 16 != 0 or cw % 16 != 0 or min(ch, cw) < 64:
             rh = max(64, ((round(ch * scale) + 7) // 16) * 16)
@@ -1281,65 +1614,21 @@ class MiniMaxRemover:
         imgs_np = np.stack(crops_rgb)
         msks_np = (np.stack(msks_work) != 0).astype(np.float32)
 
+        keep_resident = self._can_keep_resident(rw, rh, t_pad)
         try:
             check()
-            imgs_t = torch.from_numpy(imgs_np).permute(3, 0, 1, 2).unsqueeze(0).to(self.device, dtype=torch.float16) / 127.5 - 1.0
-            msks_t = torch.from_numpy(msks_np).unsqueeze(0).unsqueeze(0).repeat(1, 3, 1, 1, 1).to(self.device, dtype=torch.float16)
-            masked_imgs_t = imgs_t * (1.0 - msks_t)
-
-            # Phase 1: 3D VAE encode
-            self.vae.to(self.device)
-            latents_mean = torch.tensor(self.vae.config.latents_mean, device=self.device, dtype=torch.float16).view(
-                1, self.vae.config.z_dim, 1, 1, 1
-            )
-            latents_std = 1.0 / torch.tensor(self.vae.config.latents_std, device=self.device, dtype=torch.float16).view(
-                1, self.vae.config.z_dim, 1, 1, 1
-            )
-            with torch.inference_mode():
-                masked_latents = (self.vae.encode(masked_imgs_t).latent_dist.mode() - latents_mean) * latents_std
-                masks_latents = (self.vae.encode(2.0 * msks_t - 1.0).latent_dist.mode() - latents_mean) * latents_std
-            del imgs_t, msks_t, masked_imgs_t
-            self.vae.to("cpu")
-            torch.cuda.empty_cache()
-
-            # Phase 2: 1.3B DiT denoising (no CFG)
+            video_np = self._run_diffusion_chunk(imgs_np, msks_np, t_len, t_pad, rw, rh, check, keep_resident)
+        except torch.cuda.OutOfMemoryError:
+            if not keep_resident:
+                self.offload()
+                raise
+            logging.warning("MiniMax-Remover resident VRAM exceeded; falling back to phased CPU offload for this chunk.")
+            self.offload()
             check()
-            self.transformer.to(self.device)
-            scheduler = self.scheduler_cls.from_config(self.scheduler_config)
-            scheduler.set_timesteps(self.steps, device=self.device)
-            num_latent_frames = (t_pad - 1) // 4 + 1
-            gen = torch.Generator(device=self.device).manual_seed(42)
-            latents = torch.randn(
-                (1, 16, num_latent_frames, rh // 8, rw // 8),
-                generator=gen,
-                device=self.device,
-                dtype=torch.float16,
-            )
-            with torch.inference_mode():
-                for step_t in scheduler.timesteps:
-                    check()
-                    inp = torch.cat([latents, masked_latents, masks_latents], dim=1)
-                    noise_pred = self.transformer(hidden_states=inp, timestep=step_t.expand(1))[0]
-                    latents = scheduler.step(noise_pred, step_t, latents, return_dict=False)[0]
-                    del inp, noise_pred
-            del masked_latents, masks_latents, scheduler
-            self.transformer.to("cpu")
-            torch.cuda.empty_cache()
-
-            # Phase 3: 3D VAE decode
-            check()
-            self.vae.to(self.device)
-            with torch.inference_mode():
-                dec_latents = latents / latents_std + latents_mean
-                video = self.vae.decode(dec_latents, return_dict=False)[0]
-                if not torch.isfinite(video).all().item():
-                    raise MediaError("MiniMax-Remover produced an invalid result.")
-            video_np = ((video[0, :, :t_len].clamp(-1, 1) + 1.0) * 127.5).byte().permute(1, 2, 3, 0).cpu().numpy()[:, :, :, ::-1]
-            del latents, dec_latents, video
-        finally:
-            self.vae.to("cpu")
-            self.transformer.to("cpu")
-            torch.cuda.empty_cache()
+            video_np = self._run_diffusion_chunk(imgs_np, msks_np, t_len, t_pad, rw, rh, check, keep_resident=False)
+        except BaseException:
+            self.offload()
+            raise
 
         keep_indices = list(range(*keep.indices(t_len)))
         outputs = []
@@ -1472,12 +1761,85 @@ class _FFmpegFrameReader:
         return True, frame
 
 
-class RepairEngine:
+class _RepairSlot:
+    """Thread-isolated GPU model + OCR detector slot so concurrent repair jobs never collide."""
     def __init__(self):
         self.model = None
         self.detector = None
 
+    def load_model(self):
+        if self.model is None:
+            self.model = MiniMaxRemover() if minimax_installed() else ProPainter()
+        return self.model
+
+    def load_detector(self):
+        if self.detector is None:
+            self.detector = SubtitleDetector()
+        return self.detector
+
+
+class RepairEngine:
+    def __init__(self, gpu_budget=None):
+        self._lock = threading.Lock()
+        self._cond = threading.Condition(self._lock)
+        self._idle_slots = []
+        self._active_gpu = 0
+        self._gpu_budget = gpu_budget or (lambda: (1, True))
+
+    def set_gpu_budget(self, fn):
+        with self._lock:
+            self._gpu_budget = fn
+            self._cond.notify_all()
+
+    @property
+    def active_gpu(self):
+        with self._lock:
+            return self._active_gpu
+
+    def _can_admit_gpu(self, max_slots, auto_mode):
+        if self._active_gpu == 0:
+            return True
+        if self._active_gpu >= max_slots:
+            return False
+        if not auto_mode:
+            return True
+        # In auto mode, admit an additional concurrent GPU slot only when live free VRAM has headroom.
+        info = cuda_status()
+        free_mb = info.get("free_mb", 0)
+        return free_mb >= VRAM_PER_EXTRA_SLOT_MB
+
+    @contextmanager
+    def _acquire_gpu_slot(self, check):
+        slot = None
+        with self._cond:
+            while True:
+                check()
+                max_slots, auto_mode = self._gpu_budget()
+                max_slots = max(1, int(max_slots))
+                if self._can_admit_gpu(max_slots, auto_mode):
+                    self._active_gpu += 1
+                    slot = self._idle_slots.pop() if self._idle_slots else _RepairSlot()
+                    break
+                self._cond.wait(timeout=0.25)
+        try:
+            yield slot
+        finally:
+            if slot is not None and slot.model is not None:
+                try:
+                    if hasattr(slot.model, "offload"):
+                        slot.model.offload()
+                    else:
+                        slot.model.torch.cuda.empty_cache()
+                except Exception:
+                    pass
+            with self._cond:
+                self._active_gpu = max(0, self._active_gpu - 1)
+                if slot is not None:
+                    self._idle_slots.append(slot)
+                self._cond.notify_all()
+
     def run(self, source, destination, options, check, progress):
+        # Phase 1 (CPU prep): probe & validate input metadata without occupying a GPU slot.
         src = probe(source)
         color = _probe_color(source)
         ffmpeg = tool("ffmpeg")
@@ -1493,6 +1855,7 @@ class RepairEngine:
         finally:
             cap.release()
         log = destination.with_name(destination.name + ".encode.log")
+        engine_name = "MiniMax-Remover CUDA" if minimax_installed() else "ProPainter + Big-LaMa CUDA"
         try:
             dec_cmd = [
                 ffmpeg, "-v", "error", "-nostdin", "-protocol_whitelist", "file,pipe",
@@ -1504,62 +1867,60 @@ class RepairEngine:
                 "-video_size", f"{width}x{height}", "-framerate", str(fps), "-i", "pipe:0",
                 "-protocol_whitelist", "file", "-i", str(source), "-map", "0:v:0", "-map", "1:a:0?",
                 *_color_encode_args(color),
-                "-c:v", "libx264", "-preset", "fast", "-crf", "17", "-pix_fmt", "yuv420p",
+                *h264_encode_args(width, height, crf=17, preset="fast"),
                 "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart", str(destination),
             ]
             with log.open("wb") as errors, media_process(
-                dec_cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-            ) as dec_proc, media_process(
                 enc_cmd, stdin=subprocess.PIPE, stderr=errors, stdout=subprocess.DEVNULL,
             ) as proc:
-                try:
-                    reader = _FFmpegFrameReader(dec_proc.stdout, width, height)
-                    self._encode(reader, proc, estimated, options, check, progress, width, height)
-                    proc.stdin.close()
-                    if wait_for_process(proc, 60, check, "FFmpeg timed out while finalizing the MP4."):
-                        raise MediaError("FFmpeg could not encode the repair result.")
-                except BrokenPipeError:
-                    raise MediaError("FFmpeg stopped writing the repair result.") from None
+                # Phase 2 (GPU inference): hold a GPU slot only during OCR + inpainting; release immediately after last frame!
+                with self._acquire_gpu_slot(check) as slot:
+                    with media_process(
+                        dec_cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                    ) as dec_proc:
+                        try:
+                            reader = _FFmpegFrameReader(dec_proc.stdout, width, height)
+                            self._encode(slot, reader, proc, estimated, options, check, progress, width, height)
+                            proc.stdin.close()
+                            if slot.model is not None:
+                                engine_name = getattr(slot.model, "engine_name", engine_name)
+                        except BrokenPipeError:
+                            raise MediaError("FFmpeg stopped writing the repair result.") from None
+                # Phase 3 (CPU finalize, GPU slot already released for next queued video!):
+                if wait_for_process(proc, 60, check, "FFmpeg timed out while finalizing the MP4."):
+                    raise MediaError("FFmpeg could not encode the repair result.")
             info = validate_media(destination, check)
             if (info["width"], info["height"]) != (width, height) or (src["audio"] and not info["audio"]):
                 raise MediaError("The result did not preserve video dimensions or audio.")
             if abs(info["duration"] - src["duration"]) > max(.3, 3 / fps):
                 raise MediaError("Video timing changed. This version does not support this frame timing.")
-            info["engine"] = getattr(self.model, "engine_name", "ProPainter + Big-LaMa CUDA")
+            info["engine"] = engine_name
             return info
         finally:
             log.unlink(missing_ok=True)
-            if self.model is not None:
-                self.model.torch.cuda.empty_cache()
 
-    def _load_model(self):
-        if self.model is None:
-            self.model = MiniMaxRemover() if minimax_installed() else ProPainter()
-        return self.model
-
-    def _encode(self, cap, proc, estimated, options, check, progress, width, height):
+    def _encode(self, slot, cap, proc, estimated, options, check, progress, width, height):
         written = altered = 0
         auto = bool(options.get("auto"))
         regions = options.get("regions")
-        adaptive_mask = None
+        detector = None
         if auto or regions:
-            if self.detector is None:
-                self.detector = SubtitleDetector()
+            detector = slot.load_detector()
             if auto:
-                self.detector.reset_auto_state()
-            if regions:
-                adaptive_mask = lambda frame: self.detector.mask(frame, regions)
+                detector.reset_auto_state()
         channel_count = 2 if auto else (len(regions) if regions else 1)
         use_minimax = minimax_installed()
-        win_core, win_overlap = (25, 4) if use_minimax else (36, 6)
+        win_core, win_overlap = (33, 4) if use_minimax else (36, 6)
         for chunk, core in windows(
-            _scene_inputs(cap, options.get("roi", ROI), check, adaptive_mask, raw_only=auto),
+            _scene_inputs(cap, options.get("roi", ROI), check, None, raw_only=(auto or bool(regions))),
             core=win_core,
             overlap=win_overlap,
         ):
             frames, masks = zip(*(pair[0] for pair in chunk))
             if auto:
-                masks = self.detector.auto_masks(frames, check)
+                masks = detector.auto_masks(frames, check)
+            elif regions:
+                masks = detector.region_masks(frames, regions, check)
             working = list(frames)
             active = np.bitwise_or.reduce(masks[core])
             for index in range(channel_count):
@@ -1567,7 +1928,7 @@ class RepairEngine:
                 if not (active & bit).any():
                     continue
                 check()
-                model = self._load_model()
+                model = slot.load_model()
                 masks_bin = [((m & bit) != 0).astype(np.uint8) for m in masks]
                 repaired_core, delta = model.inpaint_shot(working, masks_bin, core, check)
                 altered += delta
@@ -1580,7 +1941,7 @@ class RepairEngine:
                     raise MediaError("Video dimensions changed during decoding.")
                 proc.stdin.write(frame.tobytes())
                 written += 1
-            progress(min(.96, written / estimated))
+            progress(min(.94, written / estimated))
         if not altered:
             if auto:
                 raise MediaError("No reliable subtitle was found automatically. Switch to manual region selection if needed.")

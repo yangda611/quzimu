@@ -7,6 +7,7 @@ from unittest.mock import patch
 from fastapi.testclient import TestClient
 
 from quzimu.dedup import DEFAULT_DEDUP_OPTIONS, DedupEngine, normalize_dedup_options
+from quzimu.repair import recommended_gpu_concurrency
 from quzimu.web import create_app
 
 
@@ -130,6 +131,48 @@ class DedupAndProfileTests(unittest.TestCase):
         self.assertTrue(opts["transitions"]["enabled"])
         self.assertTrue(opts["sharpen"]["enabled"])
         self.assertFalse(opts["mirror"]["enabled"])
+
+    def test_vram_recommendation_and_dynamic_concurrency_hot_reload(self):
+        self.assertEqual(recommended_gpu_concurrency(8192), 1)
+        self.assertEqual(recommended_gpu_concurrency(16384), 2)
+        self.assertEqual(recommended_gpu_concurrency(24576), 3)
+        self.assertEqual(recommended_gpu_concurrency(32768), 4)
+
+        origin = {"Origin": "http://testserver"}
+        cuda_mock = {"ready": True, "device": "RTX 3060 Ti", "total_mb": 8192, "free_mb": 6000,
+                     "used_mb": 2192, "recommended_concurrency": 1}
+        with (tempfile.TemporaryDirectory() as temp,
+              patch("quzimu.web.cuda_status", return_value=cuda_mock),
+              patch("quzimu.runtime.cuda_status", return_value=cuda_mock),
+              patch("quzimu.web.subtitle_detector_installed", return_value=True)):
+            app = create_app(Path(temp), hosts=["testserver"])
+            with TestClient(app) as client:
+                client.get("/")
+                st = client.get("/api/status").json()
+                conc = st["concurrency"]
+                self.assertEqual(conc["mode"], "auto")
+                self.assertEqual(conc["effective_gpu_limit"], 1)
+                self.assertTrue(conc["pipeline_overlap"])
+                self.assertEqual(conc["effective_pipeline_limit"], 2)
+
+                # Hot-switch to manual=2 and dedup=3 without restart
+                res = client.patch("/api/system/concurrency", json={
+                    "mode": "manual", "manual_concurrency": 2, "pipeline_overlap": False, "dedup_workers": 3
+                }, headers=origin)
+                self.assertEqual(res.status_code, 200)
+                updated = res.json()["concurrency"]
+                self.assertEqual(updated["mode"], "manual")
+                self.assertEqual(updated["effective_gpu_limit"], 2)
+                self.assertEqual(updated["effective_pipeline_limit"], 2)
+                self.assertEqual(updated["dedup_workers"], 3)
+
+                # Switch back to auto + pipeline_overlap=True
+                res2 = client.patch("/api/system/concurrency", json={
+                    "mode": "auto", "pipeline_overlap": True
+                }, headers=origin)
+                self.assertEqual(res2.status_code, 200)
+                self.assertEqual(res2.json()["concurrency"]["effective_gpu_limit"], 1)
+                self.assertEqual(res2.json()["concurrency"]["effective_pipeline_limit"], 2)
 
 
 if __name__ == "__main__":

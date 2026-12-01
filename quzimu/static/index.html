@@ -4,8 +4,8 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width,initial-scale=1">
   <title>Quzimu Studio · 视频去字幕与二创去重工作台</title>
-  <link rel="stylesheet" href="/static/app.css?v=3">
-  <script src="/static/app.js?v=3" defer></script>
+  <link rel="stylesheet" href="/static/app.css?v=5">
+  <script src="/static/app.js?v=5" defer></script>
 </head>
 <body>
   <aside class="rail" aria-label="主导航">
@@ -56,10 +56,15 @@
           <strong id="device-title">检测硬件中…</strong>
         </div>
         <small id="device-detail">正在连接推理引擎</small>
+        <small id="device-vram" class="device-vram"></small>
         <div class="channel-mini">
           <span id="mini-gpu">GPU 去字幕 0/1</span>
           <span id="mini-cpu">CPU 去重 0/2</span>
         </div>
+        <button type="button" class="version-bar" id="rail-version-btn" title="查看服务端版本与一键更新">
+          <span id="rail-version-text">v1.0.0</span>
+          <span class="version-action">系统更新</span>
+        </button>
       </div>
     </div>
   </aside>
@@ -88,6 +93,7 @@
 
     <main class="canvas">
       <p id="connection" class="connection-banner" role="status" hidden></p>
+      <p id="maintenance-banner" class="maintenance-banner" role="status" hidden></p>
 
       <!-- VIEW 1: OVERVIEW -->
       <section class="view" id="view-overview">
@@ -298,6 +304,80 @@
           </div>
         </div>
 
+        <div class="panel gpu-panel">
+          <div class="gpu-col-stats">
+            <div class="gpu-head-row">
+              <div class="panel-title">
+                <span class="surface-icon teal" data-icon="cpu"></span>
+                <div>
+                  <h2 id="gpu-card-name">GPU 显存与算力监测</h2>
+                  <p id="gpu-card-engine">实时读取显卡显存，动态评估安全并发上限</p>
+                </div>
+              </div>
+              <span class="rec-badge" id="gpu-rec-badge">推荐并发 1</span>
+            </div>
+            <div class="vram-meter">
+              <div class="vram-meter-head">
+                <span>显存占用</span>
+                <strong id="vram-text">-- / -- GB</strong>
+              </div>
+              <div class="vram-track"><div class="vram-fill" id="vram-fill"></div></div>
+              <div class="vram-meta">
+                <span id="vram-free-text">空闲显存 -- GB</span>
+                <span id="gpu-slots-text">GPU 推理 0/1 · 流水线 0/2</span>
+              </div>
+            </div>
+          </div>
+
+          <div class="gpu-col-controls">
+            <div class="ctrl-row">
+              <div class="ctrl-label">
+                <strong>去字幕 GPU 并发模式</strong>
+                <small>修改后即时热生效，无需重启 Docker</small>
+              </div>
+              <div class="segmented" id="conc-mode-group" role="group" aria-label="并发模式">
+                <button type="button" class="active" data-mode="auto">自动（按显存）</button>
+                <button type="button" data-mode="manual">手动指定</button>
+              </div>
+            </div>
+
+            <div class="ctrl-row" id="conc-manual-row" hidden>
+              <div class="ctrl-label">
+                <strong>手动 GPU 并发数</strong>
+                <small id="conc-manual-hint">单任务峰值约需 4.0~4.5 GB 显存</small>
+              </div>
+              <div class="segmented" id="conc-manual-group" role="group" aria-label="手动并发数">
+                <button type="button" data-val="1">1</button>
+                <button type="button" data-val="2">2</button>
+                <button type="button" data-val="3">3</button>
+                <button type="button" data-val="4">4</button>
+              </div>
+            </div>
+            <p id="conc-oom-warn" class="oom-warn" hidden></p>
+
+            <div class="ctrl-row">
+              <div class="ctrl-label">
+                <strong>流水线重叠加速</strong>
+                <small>当前任务做最后编码校验时，下一任务提前接管 GPU（不涨显存，提速 15%~25%）</small>
+              </div>
+              <label class="switch"><input type="checkbox" id="conc-overlap-toggle" checked><span class="slider"></span></label>
+            </div>
+
+            <div class="ctrl-row">
+              <div class="ctrl-label">
+                <strong>二创去重并发数（CPU / FFmpeg）</strong>
+                <small>与 GPU 去字幕独立运行，互不阻塞</small>
+              </div>
+              <div class="segmented" id="conc-dedup-group" role="group" aria-label="去重并发数">
+                <button type="button" data-val="1">1</button>
+                <button type="button" data-val="2" class="active">2</button>
+                <button type="button" data-val="3">3</button>
+                <button type="button" data-val="4">4</button>
+              </div>
+            </div>
+          </div>
+        </div>
+
         <div class="channels-grid" id="team-channels"></div>
 
         <div class="panel">
@@ -312,6 +392,89 @@
             <button type="button" class="plain-btn" id="team-open-picker"><span data-icon="plus"></span>新增/切换成员</button>
           </div>
           <div id="team-members" class="members-grid"></div>
+        </div>
+
+        <div class="panel update-panel" id="server-update-panel">
+          <div class="panel-head">
+            <div class="panel-title">
+              <span class="surface-icon teal" data-icon="refresh"></span>
+              <div>
+                <h2>局域网服务端与一键更新</h2>
+                <p id="server-version-meta">当前版本 v1.0.0 · 仅热更新业务代码，不重复下载 PyTorch 与 AI 模型</p>
+              </div>
+            </div>
+            <div class="panel-actions update-admin-bar">
+              <span class="admin-pill" id="admin-status-pill">检测权限中…</span>
+              <button type="button" class="plain-btn" id="btn-admin-unlock" hidden>管理员解锁</button>
+              <button type="button" class="plain-btn" id="btn-admin-password" hidden>局域网管理口令</button>
+              <button type="button" class="plain-btn" id="btn-admin-logout" hidden>锁定退出</button>
+            </div>
+          </div>
+
+          <div class="lan-share-bar">
+            <div class="lan-share-info">
+              <small>公司局域网访问地址（同事用浏览器直接打开）</small>
+              <div class="lan-urls-list" id="lan-urls-list">
+                <code class="lan-url-chip">检测中…</code>
+              </div>
+            </div>
+            <button type="button" class="secondary" id="btn-copy-lan-url">复制局域网地址</button>
+          </div>
+
+          <div id="update-last-banner" class="update-notice" hidden></div>
+
+          <div id="update-guest-hint" class="update-guest-hint" hidden>
+            当前为局域网访客视图。如需检查更新、上传离线更新包或调整算力并发，请在服务器本机打开页面或点击右上角「管理员解锁」。
+          </div>
+
+          <div id="update-admin-wrap" hidden>
+            <div class="update-actions-row">
+              <button type="button" class="primary" id="btn-check-update"><span data-icon="refresh"></span>检查更新</button>
+              <button type="button" class="secondary" id="btn-upload-update"><span data-icon="upload"></span>上传离线更新包 (.zip)</button>
+              <input type="file" id="update-zip-file" accept=".zip,application/zip" hidden>
+              <button type="button" class="secondary" id="btn-restart-server">重启服务</button>
+              <button type="button" class="ghost" id="btn-toggle-update-cfg">更新源配置</button>
+            </div>
+
+            <div id="update-result-box" class="update-result-box" hidden>
+              <div class="update-result-head">
+                <div>
+                  <strong id="update-result-title">发现新版本</strong>
+                  <small id="update-result-meta"></small>
+                </div>
+                <div class="update-result-actions">
+                  <button type="button" class="primary" id="btn-apply-update" hidden>一键更新并重启</button>
+                  <button type="button" class="secondary" id="btn-force-update" hidden>立即强制更新</button>
+                  <button type="button" class="secondary" id="btn-cancel-update" hidden>取消等待</button>
+                </div>
+              </div>
+              <pre id="update-result-notes" class="update-notes" hidden></pre>
+            </div>
+
+            <form id="update-config-form" class="update-config-form" hidden>
+              <div class="update-config-grid">
+                <div class="field">
+                  <label for="cfg-github-repo">GitHub 仓库（owner/repo）</label>
+                  <input id="cfg-github-repo" type="text" maxlength="120" placeholder="yangda611/quzimu">
+                </div>
+                <div class="field">
+                  <label for="cfg-github-proxy">GitHub 镜像加速前缀（选填，国内建议配置）</label>
+                  <input id="cfg-github-proxy" type="text" maxlength="240" placeholder="例如：https://gh-proxy.com/">
+                </div>
+                <div class="field">
+                  <label for="cfg-manifest-url">自定义更新清单 URL / 内网共享路径（选填，填写后优先于 GitHub）</label>
+                  <input id="cfg-manifest-url" type="text" maxlength="512" placeholder="例如：https://.../latest.json 或 \\192.168.1.10\share\latest.json">
+                </div>
+                <div class="field">
+                  <label for="cfg-pypi-index">PyPI 镜像源（仅当新版本变更依赖时增量安装）</label>
+                  <input id="cfg-pypi-index" type="text" maxlength="240" placeholder="https://pypi.tuna.tsinghua.edu.cn/simple">
+                </div>
+              </div>
+              <div class="settings-actions">
+                <button type="submit" class="primary">保存更新源配置</button>
+              </div>
+            </form>
+          </div>
         </div>
       </section>
     </main>
@@ -637,6 +800,42 @@
       <footer class="dialog-footer">
         <button type="button" class="secondary" id="cancel-note">取消</button>
         <button type="submit" class="primary">保存备注</button>
+      </footer>
+    </form>
+  </dialog>
+
+  <!-- MODAL 5: ADMIN UNLOCK -->
+  <dialog id="admin-unlock-dialog" class="modal-sm" aria-labelledby="admin-unlock-title">
+    <header class="dialog-header">
+      <h2 id="admin-unlock-title">管理员身份解锁</h2>
+      <button type="button" id="close-admin-unlock" class="icon-button" aria-label="关闭"><span data-icon="x"></span></button>
+    </header>
+    <form id="admin-unlock-form">
+      <div class="dialog-body note-body">
+        <label for="admin-unlock-input">请输入局域网管理员口令（在服务器本机访问无需口令）</label>
+        <input id="admin-unlock-input" type="password" maxlength="64" placeholder="输入管理员口令" required autocomplete="current-password">
+      </div>
+      <footer class="dialog-footer">
+        <button type="button" class="secondary" id="cancel-admin-unlock">取消</button>
+        <button type="submit" class="primary">验证并解锁</button>
+      </footer>
+    </form>
+  </dialog>
+
+  <!-- MODAL 6: ADMIN PASSWORD CONFIG -->
+  <dialog id="admin-password-dialog" class="modal-sm" aria-labelledby="admin-password-title">
+    <header class="dialog-header">
+      <h2 id="admin-password-title">设置局域网管理口令</h2>
+      <button type="button" id="close-admin-password" class="icon-button" aria-label="关闭"><span data-icon="x"></span></button>
+    </header>
+    <form id="admin-password-form">
+      <div class="dialog-body note-body">
+        <label for="admin-password-input">设置后，管理员在公司其他电脑也可输入此口令一键更新服务（4~64 位；留空保存则清空口令，仅限服务器本机管理）</label>
+        <input id="admin-password-input" type="password" maxlength="64" placeholder="留空表示禁用局域网远程管理" autocomplete="new-password">
+      </div>
+      <footer class="dialog-footer">
+        <button type="button" class="secondary" id="cancel-admin-password">取消</button>
+        <button type="submit" class="primary">保存口令</button>
       </footer>
     </form>
   </dialog>

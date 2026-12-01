@@ -14,11 +14,13 @@ from starlette.concurrency import run_in_threadpool
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 from starlette.requests import ClientDisconnect
 
+from . import __version__
 from .dedup import DEFAULT_DEDUP_OPTIONS, DedupEngine, ensure_pip_assets, extract_thumbnail, normalize_dedup_options
 from .media import MAX_BYTES, ROOT, MediaError, fetch_video, normalize_link, validate_media
 from .repair import MAX_REGIONS, ROI, RepairEngine, cuda_status, subtitle_detector_installed
 from .runtime import Runtime, instance_lock
 from .store import Rejected, Store
+from .updater import ADMIN_COOKIE, MAX_UPDATE_BYTES, UpdateManager
 
 
 STATIC = Path(__file__).resolve().parent / "static"
@@ -151,6 +153,32 @@ class NoteInput(BaseModel):
     note: str = Field(default="", max_length=120)
 
 
+class ConcurrencyInput(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    mode: Literal["auto", "manual"] | None = None
+    manual_concurrency: int | None = Field(default=None, ge=1, le=6)
+    pipeline_overlap: bool | None = None
+    dedup_workers: int | None = Field(default=None, ge=1, le=6)
+
+
+class AdminPasswordInput(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    password: str = Field(default="", max_length=64)
+
+
+class UpdateConfigInput(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    github_repo: str | None = Field(default=None, max_length=120)
+    github_proxy: str | None = Field(default=None, max_length=240)
+    manifest_url: str | None = Field(default=None, max_length=512)
+    pypi_index: str | None = Field(default=None, max_length=240)
+
+
+class UpdateApplyInput(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    force: bool = False
+
+
 def public(job):
     data = {key: job[key] for key in (
         "id", "kind", "source", "parent", "options", "state", "info",
@@ -180,6 +208,14 @@ def _set_session_cookie(response, request, token):
     )
 
 
+def _set_admin_cookie(response, request, token):
+    proto = request.headers.get("x-forwarded-proto", request.url.scheme)
+    response.set_cookie(
+        ADMIN_COOKIE, token, max_age=30 * 86400,
+        httponly=True, samesite="lax", secure=(proto == "https"),
+    )
+
+
 def _safe_filename(prefix, job):
     note = re.sub(r'[\\/:*?"<>|\r\n]+', "_", (job.get("note") or "").strip()).strip(" ._")
     if note:
@@ -187,15 +223,24 @@ def _safe_filename(prefix, job):
     return f"{prefix}-{job['id'][:8]}.mp4"
 
 
-def create_app(data=None, source=None, repair=None, dedup=None, hosts=None):
+def create_app(data=None, source=None, repair=None, dedup=None, hosts=None, home=None):
     data = Path(data or os.getenv("QUZIMU_DATA", ROOT / "data")).resolve()
     assets = data / "assets"
     pip_dir = data / "pip_assets"
     assets.mkdir(parents=True, exist_ok=True)
     pip_dir.mkdir(parents=True, exist_ok=True)
     store = Store(data / "jobs.sqlite")
+    repair_engine = RepairEngine() if repair is None else None
     dedup_runner = dedup or DedupEngine(extra_pip_dir=pip_dir).run
-    runtime = Runtime(store, assets, source or fetch_video, repair or RepairEngine().run, dedup=dedup_runner)
+    runtime = Runtime(
+        store,
+        assets,
+        source or fetch_video,
+        repair or repair_engine.run,
+        dedup=dedup_runner,
+        repair_engine=repair_engine,
+    )
+    updater = UpdateManager(store, data, home_dir=home)
 
     @asynccontextmanager
     async def lifespan(app):
@@ -207,6 +252,8 @@ def create_app(data=None, source=None, repair=None, dedup=None, hosts=None):
                 await run_in_threadpool(runtime.close)
 
     app = FastAPI(title="Quzimu", lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
+    app.state.updater = updater
+    app.state.runtime = runtime
     env_hosts = [item.strip() for item in os.getenv("QUZIMU_HOSTS", "").split(",") if item.strip()]
     default_hosts = ["*"] if os.getenv("QUZIMU_HOST") == "0.0.0.0" else ["localhost", "127.0.0.1", "[::1]"]
     app.add_middleware(TrustedHostMiddleware, allowed_hosts=hosts or env_hosts or default_hosts)
@@ -299,17 +346,175 @@ def create_app(data=None, source=None, repair=None, dedup=None, hosts=None):
                     presets.append({"id": item.stem, "label": f"自定义 · {item.stem}"})
         return {"defaults": DEFAULT_DEDUP_OPTIONS, "pip_presets": presets}
 
+    @app.get("/api/health")
+    def api_health():
+        return {
+            "ok": True,
+            "version": __version__,
+            "draining": runtime.is_draining(),
+            "supervised": updater.is_supervised(),
+        }
+
     @app.get("/api/status")
     def health(request: Request):
         who = owner(request)
+        cuda = cuda_status()
+        conc = runtime.concurrency_snapshot(cuda_info=cuda)
+        upd = updater.snapshot(request, runtime)
         return {
-            "cuda": cuda_status(),
+            "version": __version__,
+            "supervised": upd["supervised"],
+            "draining": upd["draining"],
+            "admin": upd["admin"],
+            "pending_update": upd["pending"],
+            "cuda": cuda,
             "subtitle_detector": {"ready": subtitle_detector_installed()},
             "downloads": 2,
-            "repairs": 1,
-            "dedups": runtime.dedup_workers,
-            "team": store.team_monitor(who),
+            "repairs": conc["effective_pipeline_limit"],
+            "dedups": conc["dedup_workers"],
+            "concurrency": conc,
+            "team": store.team_monitor(who, worker_caps={
+                "source": 2,
+                "repair": conc["effective_pipeline_limit"],
+                "dedup": conc["dedup_workers"],
+            }),
         }
+
+    @app.patch("/api/system/concurrency")
+    def update_concurrency(request: Request, body: ConcurrencyInput):
+        owner(request)
+        updater.require_admin(request)
+        conc = runtime.update_concurrency(
+            mode=body.mode,
+            manual_concurrency=body.manual_concurrency,
+            pipeline_overlap=body.pipeline_overlap,
+            dedup_workers=body.dedup_workers,
+        )
+        return {"concurrency": conc, "cuda": cuda_status()}
+
+    @app.get("/api/system/update")
+    def get_update_status(request: Request):
+        owner(request)
+        return updater.snapshot(request, runtime)
+
+    @app.post("/api/system/admin/unlock")
+    def unlock_admin(request: Request, body: AdminPasswordInput):
+        owner(request)
+        if not updater.password_configured():
+            raise Rejected(409, "服务器尚未设置局域网管理员口令，请先在服务器本机（127.0.0.1）设置口令。")
+        if not updater.verify_password(body.password):
+            raise Rejected(403, "管理员口令不正确。")
+        token = updater.issue_admin_cookie_value()
+        snap = updater.snapshot(request, runtime)
+        snap["admin"]["is_admin"] = True
+        snap["config"] = updater.get_config()
+        response = JSONResponse(snap)
+        _set_admin_cookie(response, request, token)
+        return response
+
+    @app.post("/api/system/admin/logout")
+    def logout_admin(request: Request):
+        owner(request)
+        response = JSONResponse({"ok": True})
+        response.delete_cookie(ADMIN_COOKIE)
+        return response
+
+    @app.post("/api/system/admin/password")
+    def set_admin_password(request: Request, body: AdminPasswordInput):
+        owner(request)
+        updater.require_admin(request)
+        if updater.admin_summary(request)["env_password_locked"]:
+            raise Rejected(409, "当前由环境变量 QUZIMU_ADMIN_PASSWORD 托管口令，请在启动配置中修改。")
+        configured = updater.set_admin_password(body.password)
+        snap = updater.snapshot(request, runtime)
+        response = JSONResponse(snap)
+        if configured:
+            _set_admin_cookie(response, request, updater.issue_admin_cookie_value())
+        else:
+            response.delete_cookie(ADMIN_COOKIE)
+        return response
+
+    @app.patch("/api/system/update/config")
+    def update_updater_config(request: Request, body: UpdateConfigInput):
+        owner(request)
+        updater.require_admin(request)
+        cfg = updater.update_config(
+            github_repo=body.github_repo,
+            github_proxy=body.github_proxy,
+            manifest_url=body.manifest_url,
+            pypi_index=body.pypi_index,
+        )
+        return {"config": cfg}
+
+    @app.post("/api/system/update/check")
+    async def check_for_updates(request: Request):
+        owner(request)
+        updater.require_admin(request)
+        latest = await run_in_threadpool(updater.check_for_updates)
+        return {"latest": latest, "current_version": __version__}
+
+    @app.post("/api/system/update/apply")
+    async def apply_remote_update(request: Request, body: UpdateApplyInput):
+        owner(request)
+        updater.require_admin(request)
+        staged = await run_in_threadpool(updater.download_and_stage)
+        return updater.apply_staged(
+            staged,
+            runtime,
+            getattr(app.state, "request_shutdown", None),
+            force=body.force,
+        )
+
+    @app.post("/api/system/update/upload")
+    async def upload_offline_update(request: Request, name: str = "update.zip", force: bool = False):
+        owner(request)
+        updater.require_admin(request)
+        filename = name.replace("\\", "/").rsplit("/", 1)[-1]
+        if not filename.lower().endswith(".zip") or len(filename) > 160:
+            raise Rejected(422, "请选择 .zip 格式的更新包文件。")
+        content_length = request.headers.get("content-length", "")
+        if content_length.isdecimal() and int(content_length) > MAX_UPDATE_BYTES:
+            raise Rejected(413, "更新包超过 64 MB 限制。")
+        updater.staging_root.mkdir(parents=True, exist_ok=True)
+        temp_zip = updater.staging_root / f"upload-{secrets.token_hex(6)}.zip"
+        try:
+            size = 0
+            with temp_zip.open("wb") as handle:
+                async with asyncio.timeout(120):
+                    async for block in request.stream():
+                        size += len(block)
+                        if size > MAX_UPDATE_BYTES:
+                            raise Rejected(413, "更新包超过 64 MB 限制。")
+                        await run_in_threadpool(handle.write, block)
+            staged = await run_in_threadpool(updater.stage_zip_file, temp_zip, "", "upload")
+            return updater.apply_staged(
+                staged,
+                runtime,
+                getattr(app.state, "request_shutdown", None),
+                force=force,
+            )
+        except ClientDisconnect:
+            raise Rejected(400, "更新包上传已中断。") from None
+        except TimeoutError:
+            raise Rejected(408, "更新包上传超时。") from None
+        finally:
+            temp_zip.unlink(missing_ok=True)
+
+    @app.post("/api/system/update/cancel")
+    def cancel_pending_update(request: Request):
+        owner(request)
+        updater.require_admin(request)
+        return updater.cancel_pending(runtime)
+
+    @app.post("/api/system/restart")
+    def restart_server(request: Request, body: UpdateApplyInput):
+        owner(request)
+        updater.require_admin(request)
+        return updater.request_restart(
+            runtime,
+            getattr(app.state, "request_shutdown", None),
+            force=body.force,
+        )
 
     @app.get("/api/jobs")
     def jobs(request: Request):
