@@ -4,6 +4,7 @@ import threading
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 
+from .dedup import extract_thumbnail
 from .media import Cancelled, MediaError
 
 
@@ -29,15 +30,25 @@ def instance_lock(path):
 
 
 class Runtime:
-    def __init__(self, store, assets, source, repair):
+    def __init__(self, store, assets, source, repair, dedup=None):
         self.store, self.assets = store, assets
-        self.adapters = {"source": source, "repair": repair}
+        self.thumbs = assets / "thumbs"
+        self.thumbs.mkdir(parents=True, exist_ok=True)
+        self.adapters = {"source": source, "repair": repair, "dedup": dedup}
         self.stopping = threading.Event()
-        self.wake = {"source": threading.Event(), "repair": threading.Event()}
+        self.wake = {
+            "source": threading.Event(),
+            "repair": threading.Event(),
+            "dedup": threading.Event(),
+        }
+        self.dedup_workers = max(1, min(6, int(os.getenv("QUZIMU_DEDUP_WORKERS", "2"))))
         self.pools = []
 
     def path(self, job_id):
         return self.assets / f"{job_id}.mp4"
+
+    def thumb_path(self, job_id):
+        return self.thumbs / f"{job_id}.jpg"
 
     def start(self):
         self.store.recover()
@@ -46,14 +57,18 @@ class Runtime:
                 leftover.unlink(missing_ok=True)
             except OSError:
                 logging.warning("Could not clear stale media file %s", leftover.name)
-        for kind, size in (("source", 2), ("repair", 1)):
+        worker_specs = [("source", 2), ("repair", 1)]
+        if self.adapters.get("dedup") is not None:
+            worker_specs.append(("dedup", self.dedup_workers))
+        for kind, size in worker_specs:
             pool = ThreadPoolExecutor(max_workers=size, thread_name_prefix=kind)
             self.pools.append(pool)
             for _ in range(size):
                 pool.submit(self._loop, kind)
 
     def notify(self, kind):
-        self.wake[kind].set()
+        if kind in self.wake:
+            self.wake[kind].set()
 
     def close(self):
         self.stopping.set()
@@ -88,8 +103,14 @@ class Runtime:
         published = False
         try:
             check()
-            if claim["kind"] == "source":
+            kind = claim["kind"]
+            if kind == "source":
                 info = self.adapters["source"](claim["source"], temp, check, progress)
+            elif kind == "dedup":
+                adapter = self.adapters.get("dedup")
+                if adapter is None:
+                    raise MediaError("The deduplication engine is unavailable.")
+                info = adapter(self.path(claim["parent"]), temp, claim["options"], check, progress)
             else:
                 info = self.adapters["repair"](self.path(claim["parent"]), temp, claim["options"], check, progress)
             check()
@@ -101,6 +122,8 @@ class Runtime:
             finally:
                 if not published:
                     final.unlink(missing_ok=True)
+            if published:
+                extract_thumbnail(final, self.thumb_path(claim["id"]))
         except Cancelled:
             pass
         except MediaError as exc:

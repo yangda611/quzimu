@@ -26,6 +26,10 @@ RUN pip install --no-cache-dir \
 COPY requirements.txt /app/requirements.txt
 RUN pip install --no-cache-dir -r /app/requirements.txt
 
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    fonts-wqy-zenhei \
+    && rm -rf /var/lib/apt/lists/*
+
 COPY quzimu /app/quzimu
 
 # Expose bundled CUDA 12.6 / cuDNN 9 shared libraries so onnxruntime-gpu uses CUDAExecutionProvider cleanly.

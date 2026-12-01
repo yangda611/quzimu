@@ -9,5 +9,6 @@ tools/
 *.pyo
 *.log
 *.mp4
+!quzimu/assets/pip/*.mp4
 *.zip
 .git/

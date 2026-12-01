@@ -3,102 +3,644 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width,initial-scale=1">
-  <title>去字幕工作台</title>
-  <link rel="stylesheet" href="/static/app.css?v=2">
-  <script src="/static/app.js?v=2" defer></script>
+  <title>Quzimu Studio · 视频去字幕与二创去重工作台</title>
+  <link rel="stylesheet" href="/static/app.css?v=3">
+  <script src="/static/app.js?v=3" defer></script>
 </head>
 <body>
-  <aside class="rail">
-    <div class="brand"><span class="brand-icon" data-icon="film"></span><div><strong>去字幕</strong><small>视频处理工作台</small></div></div>
-    <nav aria-label="工作区">
-      <a href="#new-job" class="active"><span data-icon="plus"></span>新建任务</a>
-      <a href="#source-queue"><span data-icon="link"></span>下载队列</a>
-      <a href="#repair-queue"><span data-icon="captions"></span>去字幕队列</a>
+  <aside class="rail" aria-label="主导航">
+    <div class="brand">
+      <span class="brand-icon" data-icon="film"></span>
+      <div class="brand-text">
+        <strong>Quzimu Studio</strong>
+        <small>去字幕 · 二创去重工作台</small>
+      </div>
+    </div>
+
+    <div class="nav-group-label">生产工作区</div>
+    <nav class="main-nav" aria-label="视图切换">
+      <button type="button" class="nav-item active" data-view="overview">
+        <span data-icon="layout"></span>
+        <span class="nav-label">工作台总览</span>
+      </button>
+      <button type="button" class="nav-item" data-view="assets">
+        <span data-icon="folder"></span>
+        <span class="nav-label">原视频素材库</span>
+        <span class="nav-badge" id="badge-assets">0</span>
+      </button>
+      <button type="button" class="nav-item" data-view="repair">
+        <span data-icon="captions"></span>
+        <span class="nav-label">去字幕队列</span>
+        <span class="nav-badge" id="badge-repair">0</span>
+      </button>
+      <button type="button" class="nav-item" data-view="dedup">
+        <span data-icon="sparkles"></span>
+        <span class="nav-label">二创去重队列</span>
+        <span class="nav-badge" id="badge-dedup">0</span>
+      </button>
     </nav>
-    <div class="device"><span class="dot" id="device-dot"></span><div><strong id="device-title">检查 CUDA</strong><small id="device-detail">本机推理</small></div></div>
+
+    <div class="nav-group-label">团队与算力</div>
+    <nav class="main-nav" aria-label="团队监控">
+      <button type="button" class="nav-item" data-view="team">
+        <span data-icon="activity"></span>
+        <span class="nav-label">团队队列监控</span>
+        <span class="nav-badge" id="badge-team">0</span>
+      </button>
+    </nav>
+
+    <div class="rail-footer">
+      <div class="device-card">
+        <div class="device-head">
+          <span class="dot" id="device-dot"></span>
+          <strong id="device-title">检测硬件中…</strong>
+        </div>
+        <small id="device-detail">正在连接推理引擎</small>
+        <div class="channel-mini">
+          <span id="mini-gpu">GPU 去字幕 0/1</span>
+          <span id="mini-cpu">CPU 去重 0/2</span>
+        </div>
+      </div>
+    </div>
   </aside>
-  <main>
-    <header class="page-header">
-      <div><p class="eyebrow">工作区</p><h1>视频处理</h1></div>
-      <div class="local"><span data-icon="server"></span>本机工作台</div>
+
+  <div class="workspace">
+    <header class="topbar">
+      <div class="topbar-left">
+        <h1 id="view-title">工作台总览</h1>
+        <p id="view-subtitle">一站式导入视频、AI 去除硬字幕与二创去重生产</p>
+      </div>
+      <div class="topbar-right">
+        <button type="button" class="queue-pill" id="global-queue-pill" title="查看全队算力与排队详情">
+          <span class="pulse-dot" id="global-queue-dot"></span>
+          <span id="global-queue-text">算力空闲</span>
+        </button>
+        <button type="button" class="profile-chip" id="profile-chip" title="切换成员工作区或修改水印偏好">
+          <span class="avatar" id="current-avatar">?</span>
+          <span class="profile-meta">
+            <strong id="current-name">未选择成员</strong>
+            <small>点击切换工作区</small>
+          </span>
+          <span class="chevron" data-icon="chevronDown"></span>
+        </button>
+      </div>
     </header>
-    <section class="intake" id="new-job" aria-labelledby="intake-title">
-      <div class="intake-title"><span class="surface-icon" data-icon="link"></span><h2 id="intake-title">添加视频</h2></div>
-      <form id="source-form">
-        <label for="source-url">TikTok 视频链接</label>
-        <div class="intake-line">
-          <input id="source-url" name="url" type="url" maxlength="2048" placeholder="https://www.tiktok.com/@账号/video/…" required>
-          <button class="primary" type="submit"><span data-icon="plus"></span>加入下载队列</button>
+
+    <main class="canvas">
+      <p id="connection" class="connection-banner" role="status" hidden></p>
+
+      <!-- VIEW 1: OVERVIEW -->
+      <section class="view" id="view-overview">
+        <div class="kpi-grid">
+          <button type="button" class="kpi-card" data-jump="assets">
+            <div class="kpi-head">
+              <span>我的原视频素材</span>
+              <span class="kpi-icon teal" data-icon="folder"></span>
+            </div>
+            <strong class="kpi-value" id="kpi-assets">0</strong>
+            <span class="kpi-sub" id="kpi-assets-sub">下载与本地导入</span>
+          </button>
+          <button type="button" class="kpi-card" data-jump="repair">
+            <div class="kpi-head">
+              <span>进行中任务</span>
+              <span class="kpi-icon blue" data-icon="clock"></span>
+            </div>
+            <strong class="kpi-value" id="kpi-active">0</strong>
+            <span class="kpi-sub" id="kpi-active-sub">排队与处理中</span>
+          </button>
+          <button type="button" class="kpi-card" data-jump="repair">
+            <div class="kpi-head">
+              <span>待去重成品</span>
+              <span class="kpi-icon amber" data-icon="captions"></span>
+            </div>
+            <strong class="kpi-value" id="kpi-pending-dedup">0</strong>
+            <span class="kpi-sub">已去字幕 · 可发起二次去重</span>
+          </button>
+          <button type="button" class="kpi-card" data-jump="dedup">
+            <div class="kpi-head">
+              <span>二创去重成片</span>
+              <span class="kpi-icon violet" data-icon="sparkles"></span>
+            </div>
+            <strong class="kpi-value" id="kpi-dedup-ready">0</strong>
+            <span class="kpi-sub">已完成 · 可直接下载发布</span>
+          </button>
+        </div>
+
+        <div class="intake-grid">
+          <div class="panel intake-card">
+            <div class="panel-head">
+              <div class="panel-title">
+                <span class="surface-icon teal" data-icon="link"></span>
+                <div>
+                  <h2>TikTok 视频链接导入</h2>
+                  <p>支持标准视频链接与 vm/vt 短链接自动解析下载</p>
+                </div>
+              </div>
+            </div>
+            <form id="source-form" class="intake-form">
+              <div class="field">
+                <label for="source-url">视频链接</label>
+                <input id="source-url" name="url" type="url" maxlength="2048" placeholder="https://www.tiktok.com/@账号/video/…" required>
+              </div>
+              <div class="intake-row">
+                <div class="field flex-1">
+                  <label for="source-note">任务备注（选填，方便多人区分与下载命名）</label>
+                  <input id="source-note" name="note" type="text" maxlength="120" placeholder="例如：美妆口播-第03条">
+                </div>
+                <button class="primary submit-btn" type="submit"><span data-icon="plus"></span>加入下载队列</button>
+              </div>
+              <p id="intake-message" class="inline-notice" role="status"></p>
+            </form>
+          </div>
+
+          <div class="panel intake-card">
+            <div class="panel-head">
+              <div class="panel-title">
+                <span class="surface-icon blue" data-icon="upload"></span>
+                <div>
+                  <h2>本地 MP4 快速上传</h2>
+                  <p>支持拖拽文件直接入库，最大 256 MB，自动生成封面缩略图</p>
+                </div>
+              </div>
+            </div>
+            <div class="field note-inline">
+              <input id="import-note" type="text" maxlength="120" placeholder="上传备注（选填，留空默认用原文件名）">
+            </div>
+            <div class="dropzone" id="dropzone" tabindex="0" role="button" aria-label="点击或拖拽 MP4 文件上传">
+              <input type="file" id="import-file" accept=".mp4,video/mp4" hidden>
+              <span class="dropzone-icon" data-icon="upload"></span>
+              <strong>拖拽 MP4 到此处，或点击选择文件</strong>
+              <small>支持 1080p 以内 H.264 / H.265 MP4 视频</small>
+            </div>
+            <div class="upload-progress" id="upload-progress" hidden>
+              <div class="upload-progress-head">
+                <span id="upload-progress-name">正在上传…</span>
+                <strong id="upload-progress-pct">0%</strong>
+              </div>
+              <div class="bar-track"><div class="bar-fill" id="upload-progress-bar"></div></div>
+            </div>
+          </div>
+        </div>
+
+        <div class="panel">
+          <div class="panel-head">
+            <div class="panel-title">
+              <span class="surface-icon violet" data-icon="layers"></span>
+              <div>
+                <h2>我的最近生产流水线</h2>
+                <p>实时追踪「原视频 → AI 去字幕 → 二创去重」全链路状态</p>
+              </div>
+            </div>
+            <div class="panel-actions">
+              <button type="button" class="ghost" data-jump="assets">查看全部素材</button>
+            </div>
+          </div>
+          <div id="overview-pipeline" class="pipeline-list"></div>
+        </div>
+      </section>
+
+      <!-- VIEW 2: ASSETS -->
+      <section class="view" id="view-assets" hidden>
+        <div class="toolbar">
+          <div class="toolbar-left">
+            <div class="search-box">
+              <span data-icon="search"></span>
+              <input id="assets-search" type="search" placeholder="搜索文件名、备注或链接…">
+            </div>
+            <div class="segmented" id="assets-filter" role="group" aria-label="来源筛选">
+              <button type="button" class="active" data-filter="all">全部</button>
+              <button type="button" data-filter="source">TikTok 下载</button>
+              <button type="button" data-filter="import">本地导入</button>
+            </div>
+          </div>
+          <div class="toolbar-right">
+            <div class="segmented" id="assets-layout" role="group" aria-label="视图模式">
+              <button type="button" class="active" data-layout="grid" title="卡片视图"><span data-icon="grid"></span>卡片</button>
+              <button type="button" data-layout="list" title="列表视图"><span data-icon="list"></span>列表</button>
+            </div>
+            <button type="button" class="primary" id="assets-quick-import"><span data-icon="upload"></span>导入 MP4</button>
+          </div>
+        </div>
+        <div id="assets-container"></div>
+      </section>
+
+      <!-- VIEW 3: REPAIR QUEUE -->
+      <section class="view" id="view-repair" hidden>
+        <div class="toolbar">
+          <div class="toolbar-left">
+            <div class="search-box">
+              <span data-icon="search"></span>
+              <input id="repair-search" type="search" placeholder="搜索去字幕任务或备注…">
+            </div>
+            <div class="segmented" id="repair-filter" role="group" aria-label="状态筛选">
+              <button type="button" class="active" data-filter="all">全部</button>
+              <button type="button" data-filter="active">进行中</button>
+              <button type="button" data-filter="ready">已完成</button>
+              <button type="button" data-filter="failed">失败/取消</button>
+            </div>
+          </div>
+          <div class="toolbar-right">
+            <span class="toolbar-meta" id="repair-summary"></span>
+          </div>
+        </div>
+        <div class="panel table-panel">
+          <div class="table-head repair-cols">
+            <span>视频与检测方式</span>
+            <span>任务状态</span>
+            <span>提交时间</span>
+            <span class="align-right">操作</span>
+          </div>
+          <div id="repair-list"></div>
+        </div>
+      </section>
+
+      <!-- VIEW 4: DEDUP QUEUE -->
+      <section class="view" id="view-dedup" hidden>
+        <div class="toolbar">
+          <div class="toolbar-left">
+            <div class="search-box">
+              <span data-icon="search"></span>
+              <input id="dedup-search" type="search" placeholder="搜索去重成片或备注…">
+            </div>
+            <div class="segmented" id="dedup-filter" role="group" aria-label="状态筛选">
+              <button type="button" class="active" data-filter="all">全部</button>
+              <button type="button" data-filter="active">进行中</button>
+              <button type="button" data-filter="ready">已完成</button>
+              <button type="button" data-filter="failed">失败/取消</button>
+            </div>
+          </div>
+          <div class="toolbar-right">
+            <span class="toolbar-meta" id="dedup-summary"></span>
+          </div>
+        </div>
+        <div class="panel table-panel">
+          <div class="table-head dedup-cols">
+            <span>成片与启用策略</span>
+            <span>处理进度</span>
+            <span>提交时间</span>
+            <span class="align-right">操作</span>
+          </div>
+          <div id="dedup-list"></div>
+        </div>
+      </section>
+
+      <!-- VIEW 5: TEAM & QUEUE MONITOR -->
+      <section class="view" id="view-team" hidden>
+        <div class="team-banner">
+          <span class="surface-icon teal" data-icon="shield"></span>
+          <div>
+            <strong>内网多人公平调度与隐私保护</strong>
+            <p>系统内置按成员公平轮询调度（防止单人批量占满队列）。成员视频内容严格隔离，仅在此展示全站通道负载与当前占用成员昵称，方便团队错峰协作。</p>
+          </div>
+          <div class="team-today">
+            <strong id="team-today-done">0</strong>
+            <small>24h 全队完成</small>
+          </div>
+        </div>
+
+        <div class="channels-grid" id="team-channels"></div>
+
+        <div class="panel">
+          <div class="panel-head">
+            <div class="panel-title">
+              <span class="surface-icon blue" data-icon="users"></span>
+              <div>
+                <h2>团队工作区成员</h2>
+                <p>内网免密认领 · 点击任意成员工作区可跨设备同步查看对应任务</p>
+              </div>
+            </div>
+            <button type="button" class="plain-btn" id="team-open-picker"><span data-icon="plus"></span>新增/切换成员</button>
+          </div>
+          <div id="team-members" class="members-grid"></div>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <!-- MODAL 1: WORKSPACE / PROFILE PICKER (方案 A) -->
+  <dialog id="profile-dialog" class="modal-md" aria-labelledby="profile-dialog-title">
+    <header class="dialog-header">
+      <div>
+        <h2 id="profile-dialog-title">选择你的成员工作区</h2>
+        <p class="dialog-sub">公司内网免密使用 · 换电脑点选自己的名字即可找回全部视频与队列</p>
+      </div>
+      <button type="button" id="close-profile-dialog" class="icon-button" aria-label="关闭"><span data-icon="x"></span></button>
+    </header>
+    <div class="dialog-body profile-dialog-body">
+      <form id="profile-create-form" class="profile-create-box">
+        <label for="profile-name-input">首次使用？输入你的姓名或花名直接进入</label>
+        <div class="inline-form">
+          <input id="profile-name-input" type="text" maxlength="24" placeholder="例如：张三、运营-小李、剪辑-阿强" required>
+          <button type="submit" class="primary">进入工作台</button>
         </div>
       </form>
-      <div class="upload-line">
-        <input type="file" id="import-file" accept=".mp4,video/mp4" hidden>
-        <button id="import-button" class="plain"><span data-icon="upload"></span>导入本地 MP4</button>
-        <span id="intake-message" class="notification" role="status"></span>
-      </div>
-    </section>
 
-    <section class="queue" id="source-queue" aria-labelledby="source-title">
-      <div class="section-head">
-        <div class="section-label"><span class="surface-icon" data-icon="download"></span><h2 id="source-title">下载队列</h2></div>
-        <span class="queue-count" id="source-count"></span>
+      <div id="profile-existing-wrap" hidden>
+        <div class="section-mini-title">已有成员工作区（点击直接切换）</div>
+        <div id="profile-picker-grid" class="picker-grid"></div>
       </div>
-      <div class="queue-grid">
-        <div class="columns" aria-hidden="true"><span>来源</span><span>状态</span><span>提交时间</span><span>操作</span></div>
-        <div id="source-list"></div>
-      </div>
-    </section>
-    <section class="queue" id="repair-queue" aria-labelledby="repair-title">
-      <div class="section-head">
-        <div class="section-label"><span class="surface-icon" data-icon="captions"></span><h2 id="repair-title">去字幕队列</h2></div>
-        <span class="queue-count" id="repair-count"></span>
-      </div>
-      <div class="queue-grid">
-        <div class="columns" aria-hidden="true"><span>视频</span><span>状态</span><span>提交时间</span><span>操作</span></div>
-        <div id="repair-list"></div>
-      </div>
-      <p id="connection" class="connection" role="status"></p>
-    </section>
-  </main>
 
-  <dialog id="preview-dialog" aria-labelledby="preview-title">
-    <header class="dialog-header"><h2 id="preview-title"></h2><button id="close-preview" class="icon-button" aria-label="关闭" title="关闭"><span data-icon="x"></span></button></header>
+      <div id="profile-settings-wrap" class="profile-settings" hidden>
+        <div class="section-mini-title">当前成员偏好设置</div>
+        <form id="profile-settings-form" class="settings-form">
+          <div class="field">
+            <label for="setting-name">显示姓名</label>
+            <input id="setting-name" type="text" maxlength="24" required>
+          </div>
+          <div class="field">
+            <label for="setting-watermark">默认移动水印文字（开启移动水印时自动填充）</label>
+            <input id="setting-watermark" type="text" maxlength="40" placeholder="例如：@张三学剪辑">
+          </div>
+          <div class="settings-actions">
+            <button type="submit" class="secondary">保存偏好</button>
+          </div>
+        </form>
+      </div>
+    </div>
+  </dialog>
+
+  <!-- MODAL 2: VIDEO PREVIEW & SUBTITLE REGION SELECTION (PRESERVED & UPGRADED) -->
+  <dialog id="preview-dialog" class="modal-lg" aria-labelledby="preview-title">
+    <header class="dialog-header">
+      <div>
+        <h2 id="preview-title">视频预览</h2>
+        <p id="preview-subtitle" class="dialog-sub"></p>
+      </div>
+      <button type="button" id="close-preview" class="icon-button" aria-label="关闭" title="关闭"><span data-icon="x"></span></button>
+    </header>
     <div class="dialog-body">
-    <div id="player-wrap">
-      <video id="preview-video" controls playsinline preload="metadata"></video>
-      <div id="region-plane" hidden></div>
-    </div>
-    <div id="region-transport" hidden>
-      <button id="region-play" class="icon-button" aria-label="播放" title="播放"><span data-icon="play"></span></button>
-      <input id="region-time" type="range" min="0" max="1" step=".01" value="0" aria-label="预览进度">
-      <time id="region-clock">0:00</time>
-    </div>
-    <div id="region-controls" hidden>
-      <div class="region-label">
-        <h3>检测方式</h3>
-        <div class="mode-switch" role="group" aria-label="检测方式">
-          <button type="button" id="mode-auto" aria-pressed="true">全画面自动检测</button>
-          <button type="button" id="mode-manual" aria-pressed="false">手动框选区域</button>
+      <div id="player-wrap">
+        <video id="preview-video" controls playsinline preload="metadata"></video>
+        <div id="region-plane" hidden></div>
+      </div>
+      <div id="region-transport" hidden>
+        <button type="button" id="region-play" class="icon-button" aria-label="播放" title="播放"><span data-icon="play"></span></button>
+        <input id="region-time" type="range" min="0" max="1" step=".01" value="0" aria-label="预览进度">
+        <time id="region-clock">0:00</time>
+      </div>
+      <div id="region-controls" hidden>
+        <div class="region-label">
+          <h3>检测方式</h3>
+          <div class="mode-switch" role="group" aria-label="检测方式">
+            <button type="button" id="mode-auto" aria-pressed="true">全画面自动检测</button>
+            <button type="button" id="mode-manual" aria-pressed="false">手动框选区域</button>
+          </div>
+        </div>
+        <p id="auto-region-note" class="auto-note">逐帧自动识别清晰且连续出现的中英文字幕、移位字幕与顶部固定水印（含半透明底条），无需手动框选。</p>
+        <div id="manual-region-wrap" hidden>
+          <div class="region-label">
+            <h3>字幕区域</h3>
+            <div class="region-actions">
+              <button type="button" class="plain-btn" id="draw-region" aria-pressed="false">框选</button>
+              <button type="button" class="plain-btn" id="add-region" aria-pressed="false"><span data-icon="plus"></span>添加选区</button>
+            </div>
+          </div>
+          <div class="region-picker">
+            <div id="region-tabs" role="group" aria-label="字幕选区"></div>
+            <button type="button" id="remove-region" class="icon-button" aria-label="删除选区" title="删除选区"><span data-icon="trash"></span></button>
+            <button type="button" class="plain-btn" id="reset-region">恢复默认</button>
+          </div>
+          <div class="region-inputs">
+            <label>左侧 %<input class="region-value" data-part="x" type="number" min="0" max="97.5" step=".1"></label>
+            <label>顶部 %<input class="region-value" data-part="y" type="number" min="0" max="97.5" step=".1"></label>
+            <label>宽度 %<input class="region-value" data-part="w" type="number" min="2.5" max="100" step=".1"></label>
+            <label>高度 %<input class="region-value" data-part="h" type="number" min="2.5" max="100" step=".1"></label>
+          </div>
         </div>
       </div>
-      <p id="auto-region-note" class="auto-note">逐帧自动识别清晰且连续出现的中英文字幕、移位字幕与顶部固定水印（含半透明底条），无需手动框选。</p>
-      <div id="manual-region-wrap" hidden>
-        <div class="region-label"><h3>字幕区域</h3><div class="region-actions"><button class="plain" id="draw-region" aria-pressed="false">框选</button><button class="plain" id="add-region" aria-pressed="false"><span data-icon="plus"></span>添加选区</button></div></div>
-        <div class="region-picker"><div id="region-tabs" role="group" aria-label="字幕选区"></div><button id="remove-region" class="icon-button" aria-label="删除选区" title="删除选区"><span data-icon="trash"></span></button><button class="plain" id="reset-region">恢复默认</button></div>
-        <div class="region-inputs">
-          <label>左侧 %<input class="region-value" data-part="x" type="number" min="0" max="97.5" step=".1"></label>
-          <label>顶部 %<input class="region-value" data-part="y" type="number" min="0" max="97.5" step=".1"></label>
-          <label>宽度 %<input class="region-value" data-part="w" type="number" min="2.5" max="100" step=".1"></label>
-          <label>高度 %<input class="region-value" data-part="h" type="number" min="2.5" max="100" step=".1"></label>
-        </div>
-      </div>
-    </div>
     </div>
     <footer class="dialog-footer">
       <p id="dialog-message" role="status"></p>
-      <a id="preview-download" class="button"><span data-icon="download"></span>下载</a>
-      <button class="primary" id="queue-repair" hidden><span data-icon="captions"></span>加入去字幕队列</button>
+      <a id="preview-download" class="button"><span data-icon="download"></span>下载视频</a>
+      <button type="button" class="primary" id="queue-repair" hidden><span data-icon="captions"></span>加入去字幕队列</button>
     </footer>
   </dialog>
+
+  <!-- MODAL 3: 7-TECHNIQUE DEDUP CONFIG MODAL -->
+  <dialog id="dedup-dialog" class="modal-xl" aria-labelledby="dedup-dialog-title">
+    <header class="dialog-header">
+      <div>
+        <h2 id="dedup-dialog-title">二创视频去重配置</h2>
+        <p id="dedup-dialog-sub" class="dialog-sub">选择去重策略后将加入独立的二次处理队列，不阻塞 GPU 去字幕通道</p>
+      </div>
+      <button type="button" id="close-dedup" class="icon-button" aria-label="关闭"><span data-icon="x"></span></button>
+    </header>
+    <div class="dialog-body dedup-body">
+      <div class="dedup-preset-bar">
+        <div class="preset-buttons">
+          <button type="button" class="chip-btn active" id="dedup-preset-default">默认推荐（1·2·5·6）</button>
+          <button type="button" class="chip-btn" id="dedup-preset-all">强力去重（7 项全开）</button>
+        </div>
+        <span class="selected-counter" id="dedup-selected-count">已启用 4 项策略</span>
+      </div>
+
+      <div class="dedup-grid">
+        <!-- 1. PIP -->
+        <div class="dedup-card enabled" data-opt="pip">
+          <div class="dedup-card-head">
+            <div class="dedup-card-title">
+              <span class="opt-num">1</span>
+              <div>
+                <strong>添加画中画</strong>
+                <span class="tag-default">默认开启</span>
+              </div>
+            </div>
+            <label class="switch"><input type="checkbox" id="opt-pip-enabled" checked><span class="slider"></span></label>
+          </div>
+          <p class="dedup-desc">叠层内置高清风景画面，强度极低（≤ 5%）肉眼几乎不可见，不影响观感同时改变全局像素特征。</p>
+          <div class="dedup-params" id="params-pip">
+            <div class="param-row">
+              <label for="opt-pip-opacity">叠层强度 <strong id="val-pip-opacity">2%</strong></label>
+              <input type="range" id="opt-pip-opacity" min="1" max="5" step="1" value="2">
+            </div>
+            <div class="param-row">
+              <label for="opt-pip-preset">内置风景素材</label>
+              <select id="opt-pip-preset">
+                <option value="auto">随机精选风景</option>
+                <option value="meadow_sky">晴空草甸</option>
+                <option value="ocean_sunset">落日海面</option>
+                <option value="alpine_mist">云雾山峦</option>
+              </select>
+            </div>
+          </div>
+        </div>
+
+        <!-- 2. Frame Drop -->
+        <div class="dedup-card enabled" data-opt="frame_drop">
+          <div class="dedup-card-head">
+            <div class="dedup-card-title">
+              <span class="opt-num">2</span>
+              <div>
+                <strong>抽帧处理</strong>
+                <span class="tag-default">默认开启</span>
+              </div>
+            </div>
+            <label class="switch"><input type="checkbox" id="opt-fd-enabled" checked><span class="slider"></span></label>
+          </div>
+          <p class="dedup-desc">每隔固定帧数智能抽取 1 帧并自动微调音轨同步，画面自然流畅无卡顿、音画严丝合缝。</p>
+          <div class="dedup-params" id="params-frame_drop">
+            <div class="param-row">
+              <label for="opt-fd-interval">抽帧密度</label>
+              <select id="opt-fd-interval">
+                <option value="60">轻度（每 60 帧抽 1 帧）</option>
+                <option value="45" selected>标准（每 45 帧抽 1 帧）</option>
+                <option value="30">强力（每 30 帧抽 1 帧）</option>
+              </select>
+            </div>
+          </div>
+        </div>
+
+        <!-- 3. Moving Watermark -->
+        <div class="dedup-card" data-opt="watermark">
+          <div class="dedup-card-head">
+            <div class="dedup-card-title">
+              <span class="opt-num">3</span>
+              <div>
+                <strong>添加移动水印</strong>
+                <span class="tag-optional">按需开启</span>
+              </div>
+            </div>
+            <label class="switch"><input type="checkbox" id="opt-wm-enabled"><span class="slider"></span></label>
+          </div>
+          <p class="dedup-desc">添加半透明账号文字水印，从画面起始位置平滑移动至结束位置，增强原创归属感。</p>
+          <div class="dedup-params" id="params-watermark" hidden>
+            <div class="param-row">
+              <label for="opt-wm-text">水印文字</label>
+              <input type="text" id="opt-wm-text" maxlength="40" placeholder="例如：@小白学剪辑">
+            </div>
+            <div class="param-grid-2">
+              <div class="param-row">
+                <label for="opt-wm-opacity">透明度 <strong id="val-wm-opacity">20%</strong></label>
+                <input type="range" id="opt-wm-opacity" min="5" max="60" step="5" value="20">
+              </div>
+              <div class="param-row">
+                <label for="opt-wm-direction">移动路径</label>
+                <select id="opt-wm-direction">
+                  <option value="tl_br">左上 → 右下</option>
+                  <option value="tr_bl">右上 → 左下</option>
+                  <option value="drift">全屏柔和漂移</option>
+                </select>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <!-- 4. Sweep -->
+        <div class="dedup-card" data-opt="sweep">
+          <div class="dedup-card-head">
+            <div class="dedup-card-title">
+              <span class="opt-num">4</span>
+              <div>
+                <strong>添加扫光效果</strong>
+                <span class="tag-optional">按需开启</span>
+              </div>
+            </div>
+            <label class="switch"><input type="checkbox" id="opt-sweep-enabled"><span class="slider"></span></label>
+          </div>
+          <p class="dedup-desc">影视解说常用斜向柔光扫过画面，采用滤色混合模式叠加，自然提升画面动态层次。</p>
+          <div class="dedup-params" id="params-sweep" hidden>
+            <div class="param-grid-2">
+              <div class="param-row">
+                <label for="opt-sweep-interval">扫光周期 <strong id="val-sweep-interval">4.0s</strong></label>
+                <input type="range" id="opt-sweep-interval" min="2" max="8" step="0.5" value="4">
+              </div>
+              <div class="param-row">
+                <label for="opt-sweep-intensity">光束亮度 <strong id="val-sweep-intensity">30%</strong></label>
+                <input type="range" id="opt-sweep-intensity" min="15" max="70" step="5" value="30">
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <!-- 5. Transitions -->
+        <div class="dedup-card enabled" data-opt="transitions">
+          <div class="dedup-card-head">
+            <div class="dedup-card-title">
+              <span class="opt-num">5</span>
+              <div>
+                <strong>分段加叠化转场</strong>
+                <span class="tag-default">默认开启</span>
+              </div>
+            </div>
+            <label class="switch"><input type="checkbox" id="opt-trans-enabled" checked><span class="slider"></span></label>
+          </div>
+          <p class="dedup-desc">自动将视频分段并在切点施加极短叠化过渡（同步平滑音频），流畅无感且打破原始结构。</p>
+          <div class="dedup-params" id="params-transitions">
+            <div class="param-grid-2">
+              <div class="param-row">
+                <label for="opt-trans-interval">分段间隔 <strong id="val-trans-interval">5.0s</strong></label>
+                <input type="range" id="opt-trans-interval" min="2.5" max="12" step="0.5" value="5">
+              </div>
+              <div class="param-row">
+                <label for="opt-trans-duration">叠化时长 <strong id="val-trans-duration">0.12s</strong></label>
+                <input type="range" id="opt-trans-duration" min="0.08" max="0.24" step="0.02" value="0.12">
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <!-- 6. Sharpen -->
+        <div class="dedup-card enabled" data-opt="sharpen">
+          <div class="dedup-card-head">
+            <div class="dedup-card-title">
+              <span class="opt-num">6</span>
+              <div>
+                <strong>清晰滤镜</strong>
+                <span class="tag-default">默认开启</span>
+              </div>
+            </div>
+            <label class="switch"><input type="checkbox" id="opt-sharpen-enabled" checked><span class="slider"></span></label>
+          </div>
+          <p class="dedup-desc">适度提升画面清晰度与色彩通透度，既改善二次编码质感，又显著改变视频画面特征。</p>
+          <div class="dedup-params" id="params-sharpen">
+            <div class="param-row">
+              <label for="opt-sharpen-strength">清晰强度 <strong id="val-sharpen-strength">20</strong></label>
+              <input type="range" id="opt-sharpen-strength" min="5" max="50" step="5" value="20">
+            </div>
+          </div>
+        </div>
+
+        <!-- 7. Mirror -->
+        <div class="dedup-card span-2" data-opt="mirror">
+          <div class="dedup-card-head">
+            <div class="dedup-card-title">
+              <span class="opt-num">7</span>
+              <div>
+                <strong>画面镜像（左右翻转）</strong>
+                <span class="tag-optional">按需开启</span>
+              </div>
+            </div>
+            <label class="switch"><input type="checkbox" id="opt-mirror-enabled"><span class="slider"></span></label>
+          </div>
+          <p class="dedup-desc">水平左右翻转整段画面，极大提升画面差异度。提示：若画面中保留有文字或品牌 Logo，开启后文字会左右反显。</p>
+        </div>
+      </div>
+    </div>
+    <footer class="dialog-footer">
+      <p id="dedup-message" class="dialog-msg" role="status"></p>
+      <button type="button" class="secondary" id="cancel-dedup">取消</button>
+      <button type="button" class="primary dedup-submit" id="submit-dedup"><span data-icon="sparkles"></span>提交至二次处理队列</button>
+    </footer>
+  </dialog>
+
+  <!-- MODAL 4: INLINE REMARK EDIT -->
+  <dialog id="note-dialog" class="modal-sm" aria-labelledby="note-dialog-title">
+    <header class="dialog-header">
+      <h2 id="note-dialog-title">编辑视频备注</h2>
+      <button type="button" id="close-note-dialog" class="icon-button" aria-label="关闭"><span data-icon="x"></span></button>
+    </header>
+    <form id="note-form">
+      <div class="dialog-body note-body">
+        <label for="note-input">备注名称（将同步显示在列表及下载文件名中）</label>
+        <input id="note-input" type="text" maxlength="120" placeholder="例如：美妆口播-第03条">
+      </div>
+      <footer class="dialog-footer">
+        <button type="button" class="secondary" id="cancel-note">取消</button>
+        <button type="submit" class="primary">保存备注</button>
+      </footer>
+    </form>
+  </dialog>
+
+  <div id="toast-stack" class="toast-stack" aria-live="polite"></div>
 </body>
 </html>
