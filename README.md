@@ -206,26 +206,39 @@ py -3.12 -m venv .venv
 
 ---
 
-### 方式三：Docker + NVIDIA GPU 部署（支持网页一键热更新，推荐整洁运维）
+### 方式三：Docker + NVIDIA GPU 部署（推荐：公开镜像仓库直拉，新机免 Git / 免构建 / 免单独下模型）
 
-项目已提供 [Dockerfile](Dockerfile)、[docker-compose.yml](docker-compose.yml)、[tools/deploy_docker.ps1](tools/deploy_docker.ps1) 与 [tools/export_docker_bundle.ps1](tools/export_docker_bundle.ps1)。镜像内置 Python 3.12、FFmpeg、PyTorch 2.7.1（CUDA 12.6 + cuDNN 9）与全部依赖，并以 `launcher/supervisor.py` 托管运行：
+项目已提供 [Dockerfile](Dockerfile)、[docker-compose.yml](docker-compose.yml)、[tools/push_docker_image.ps1](tools/push_docker_image.ps1)、[tools/deploy_docker.ps1](tools/deploy_docker.ps1) 与 [tools/export_docker_bundle.ps1](tools/export_docker_bundle.ps1)。默认构建的 **All-in-One 镜像** 已内置 Python 3.12、FFmpeg、PyTorch 2.7.1（CUDA 12.6 + cuDNN 9）、全部 Python 依赖，以及纯净的 **PP-OCRv4 + MiniMax-Remover 模型**，并以 `launcher/supervisor.py` 托管运行：
 
-- **底座与代码分层**：镜像本身几乎不需要反复重编；业务代码持久化挂载在 `./app:/app/app`，后续发版可直接通过网页 **「团队队列监控 → 一键更新并重启 / 上传离线更新包 (.zip)」** 在容器内几秒完成热更新与自动回滚，重启容器或重启电脑后版本依然保留。
-- **自动兼容镜像升级**：若以后重新执行 `docker compose up -d --build` 构建了更高版本号的镜像，容器启动时会自动用新版刷新 `./app/current`；若 `./app/current` 已通过网页更新到更高版本，重启容器绝不会回退。
+- **底座、模型与代码三层分离**：[Dockerfile](Dockerfile) 将 PyTorch CUDA、OCR/MiniMax 模型与业务代码拆为独立层（业务代码在最顶层），后续仅改代码重推镜像时只上传/下载几百 KB 增量层；平时业务更新更可直接在网页 **「团队队列监控 → 一键更新并重启」** 秒级热更新（`< 1 MB`），无需重推镜像。
+- **新电脑零代码部署**：新电脑只需装好 **NVIDIA 显卡驱动** 与 **Docker Desktop（WSL2）**，完全不需要安装 Git、Python、CUDA Toolkit，也无需 `git clone` 或本机 `docker build`。
+- **自动兼容镜像升级**：若以后拉取了更高版本号的镜像，容器启动时会自动用新版刷新 `./app/current`；若 `./app/current` 已通过网页热更新到更高版本，重启容器绝不会回退。
 
-#### Windows GPU 电脑一键 Docker 部署（二选一）
+#### A. 开发机推送公开镜像到 Docker 仓库（如阿里云 ACR 个人版）
 
-- **离线导出给新电脑（免新机编译镜像、免重新下载模型）**：
+1. 在阿里云容器镜像服务（ACR 个人版，国内免费直连速度快）或 Docker Hub 创建一个**公开仓库**（例如 `registry.cn-hangzhou.aliyuncs.com/<你的命名空间>/quzimu`），在开发机登录一次：
+   ```powershell
+   docker login registry.cn-hangzhou.aliyuncs.com
+   ```
+2. 在项目根目录执行一键构建、推送并生成新机极简部署包：
+   ```powershell
+   powershell -NoProfile -ExecutionPolicy Bypass -File tools/push_docker_image.ps1 -Image "registry.cn-hangzhou.aliyuncs.com/<你的命名空间>/quzimu"
+   ```
+   脚本会自动校验 `.runtime` 中的 8 个纯净模型文件（忽略测试视频和缓存）、构建 All-in-One 镜像并推送 `:v1.0.0` 与 `:latest`，同时生成约 **5 KB** 的 `dist/Quzimu-Docker-Deploy.zip`。
+3. **新电脑上线**：将 `dist/Quzimu-Docker-Deploy.zip` 发给任意装好 NVIDIA 驱动 + Docker Desktop 的新电脑，解压后双击 **`一键部署并启动.bat`**，即自动拉取公开镜像、生成 `.env`（含局域网 IP 与随机管理员口令）、放行防火墙并启动服务。Linux 服务器直接解压后运行 `docker compose pull && docker compose up -d` 即可。
+
+#### B. 离线局域网拷贝或本机源码构建（备选）
+
+- **离线导出给无外网/纯内网新电脑**：
   1. 在开发机运行：
      ```powershell
      powershell -NoProfile -ExecutionPolicy Bypass -File tools/export_docker_bundle.ps1
      ```
-  2. 将 `dist/Quzimu-Docker-Bundle/` 拷到公司装有 Docker Desktop（开启 WSL2 + NVIDIA GPU）的 Windows 电脑，双击 **`一键导入并启动Docker.bat`** 即可完成镜像导入、自动生成 `.env`（含宿主机真实局域网 IP 与网页管理员口令）、防火墙放行与容器启动。
-- **在目标电脑直接在线一键部署**：
+  2. 将 `dist/Quzimu-Docker-Bundle/` 拷到公司装有 Docker Desktop（开启 WSL2 + NVIDIA GPU）的 Windows 电脑，双击 **`一键导入并启动Docker.bat`** 即可上线（All-in-One 镜像已内置模型，无需重复拷贝 `.runtime/`）。
+- **直接从源码仓库本地构建运行**：
   ```powershell
-  powershell -NoProfile -ExecutionPolicy Bypass -File tools/deploy_docker.ps1 -DownloadModels -ConfigureFirewall
+  powershell -NoProfile -ExecutionPolicy Bypass -File tools/deploy_docker.ps1 -Build -ConfigureFirewall
   ```
-  脚本会自动补齐 PP-OCRv4 + MiniMax-Remover（走 `hf-mirror.com`）、生成 `.env` 并启动容器，完成后会直接打印**公司局域网访问地址**与**网页管理员口令**。
 
 #### 1. 前置要求
 
@@ -238,37 +251,26 @@ py -3.12 -m venv .venv
 docker run --rm --gpus all nvidia/cuda:12.6.0-base-ubuntu22.04 nvidia-smi
 ```
 
-#### 2. 准备宿主机模型目录（重要）
+#### 2. 宿主机持久化目录说明
 
-**Docker 镜像本身不包含模型权重**，`docker-compose.yml` 会将宿主机项目目录下的 `data/`、`app/` 和 `.runtime/` 挂载进容器：
+All-in-One 镜像已内置 PP-OCRv4 与 MiniMax-Remover 模型，`docker-compose.yml` 默认仅挂载两个宿主机持久化目录：
 
 ```yaml
 volumes:
-  - ./data:/app/data
-  - ./app:/app/app
-  - ./.runtime/ocr:/app/.runtime/ocr:ro
-  - ./.runtime/lama:/app/.runtime/lama:ro
-  - ./.runtime/propainter:/app/.runtime/propainter:ro
-  - ./.runtime/minimax-remover:/app/.runtime/minimax-remover:ro
+  - ./data:/app/data   # SQLite 任务库、日志与视频素材
+  - ./app:/app/app     # 网页「一键热更新」落盘目录
 ```
 
-启动容器前，请确保宿主机已准备好对应目录（从已有电脑拷贝，或在 Linux 上手动下载）：
+> 如需构建不含模型的精简镜像，可使用 `docker build --target slim -t quzimu:slim .`，并在 `docker-compose.yml` 中取消 `.runtime/*` 挂载注释以挂载宿主机模型目录。
 
-- **必需**：`./.runtime/ocr/ch_PP-OCRv4_det_server.onnx`（和/或 `ch_PP-OCRv4_det_mobile.onnx`）
-- **二选一（或都放）**：
-  - `./.runtime/minimax-remover/`（6 个必需文件，优先使用）
-  - `./.runtime/propainter/` + `./.runtime/lama/big-lama.pt`（备选引擎）
-
-> 即使只使用其中一套修复引擎，建议也先用 `mkdir -p .runtime/{ocr,lama,propainter,minimax-remover} data` 创建好空目录，避免 Docker 自动以 root 权限建目录。
-
-#### 3. 构建并启动
+#### 3. 命令行直接启动（Linux / 手动方式）
 
 ```bash
-git clone https://github.com/yangda611/quzimu.git
-cd quzimu
-mkdir -p data .runtime/ocr .runtime/lama .runtime/propainter .runtime/minimax-remover
+# 拉取公开镜像并后台启动（无需 git clone 和 docker build）
+docker compose pull
+docker compose up -d
 
-# 构建并后台启动（Dockerfile 默认使用 DaoCloud 基础镜像；海外环境可传 BASE_IMAGE=python:3.12-slim）
+# 如在源码目录本地构建（Dockerfile 默认使用 DaoCloud 基础镜像；海外环境可传 BASE_IMAGE=python:3.12-slim）
 docker compose up -d --build
 ```
 

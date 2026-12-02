@@ -48,56 +48,34 @@ if (-not $SkipBuild -or -not $hasImage) {
 # 2. Export image tar
 Write-Host "[2/4] 导出离线镜像 quzimu-cuda-image.tar ..." -ForegroundColor Yellow
 if (Test-Path -LiteralPath $OutDir) { Remove-Item -LiteralPath $OutDir -Recurse -Force }
-New-Item -ItemType Directory -Force -Path $OutDir, (Join-Path $OutDir "tools"), (Join-Path $OutDir "data"), (Join-Path $OutDir "app"), (Join-Path $OutDir ".runtime") | Out-Null
+New-Item -ItemType Directory -Force -Path $OutDir, (Join-Path $OutDir "tools"), (Join-Path $OutDir "data"), (Join-Path $OutDir "app") | Out-Null
 Run-Cmd 'docker' @('save', '-o', (Join-Path $OutDir "quzimu-cuda-image.tar"), 'quzimu:cuda')
 
-Copy-Item -LiteralPath (Join-Path $repoRoot "docker-compose.yml") -Destination (Join-Path $OutDir "docker-compose.yml") -Force
+# Strip build section for standalone offline bundle so docker compose never tries to build
+$composeRaw = Get-Content -LiteralPath (Join-Path $repoRoot "docker-compose.yml") -Raw -Encoding UTF8
+$composeStandalone = [regex]::Replace($composeRaw, '(?ms)^    build:\r?\n(?:      [^\r\n]+\r?\n)+', '')
+[System.IO.File]::WriteAllText((Join-Path $OutDir "docker-compose.yml"), $composeStandalone, [System.Text.UTF8Encoding]::new($false))
 Copy-Item -LiteralPath (Join-Path $repoRoot ".env.docker.example") -Destination (Join-Path $OutDir ".env.docker.example") -Force
 Copy-Item -LiteralPath (Join-Path $repoRoot "tools\deploy_docker.ps1") -Destination (Join-Path $OutDir "tools\deploy_docker.ps1") -Force
 Copy-Item -LiteralPath (Join-Path $repoRoot "README.md") -Destination (Join-Path $OutDir "README.md") -Force
 
-# 3. Copy ONLY clean required models
-if (-not $SkipModels) {
-    Write-Host "[3/4] 拷贝纯净模型文件（PP-OCRv4 + MiniMax-Remover）..." -ForegroundColor Yellow
+# 3. Models are already baked into the allinone image; only copy fallback models if requested
+if ($IncludeFallback -and -not $SkipModels) {
+    Write-Host "[3/4] 已指定 -IncludeFallback，额外拷贝备选模型（ProPainter + Big-LaMa）..." -ForegroundColor Yellow
     $srcRuntime = Join-Path $repoRoot ".runtime"
     $dstRuntime = Join-Path $OutDir ".runtime"
-    foreach ($sub in @("ocr", "lama", "propainter", "minimax-remover")) {
+    foreach ($sub in @("lama", "propainter")) {
         New-Item -ItemType Directory -Force -Path (Join-Path $dstRuntime $sub) | Out-Null
     }
-    foreach ($f in @("ch_PP-OCRv4_det_server.onnx", "ch_PP-OCRv4_det_mobile.onnx")) {
-        $p = Join-Path "$srcRuntime\ocr" $f
-        if (Test-Path -LiteralPath $p) { Copy-Item -LiteralPath $p -Destination (Join-Path "$dstRuntime\ocr" $f) -Force }
+    if (Test-Path -LiteralPath "$srcRuntime\propainter") {
+        $null = & robocopy "$srcRuntime\propainter" "$dstRuntime\propainter" /MIR /XD .git __pycache__ inputs results /NFL /NDL /NJH /NJS /NC /NS
+        if ($LASTEXITCODE -ge 8) { throw "Robocopy propainter failed" }
     }
-    $mmFiles = @(
-        "transformer_minimax_remover.py",
-        "scheduler\scheduler_config.json",
-        "transformer\config.json",
-        "transformer\diffusion_pytorch_model.safetensors",
-        "vae\config.json",
-        "vae\diffusion_pytorch_model.safetensors"
-    )
-    $hasMinimax = $true
-    foreach ($rel in $mmFiles) {
-        if (-not (Test-Path -LiteralPath (Join-Path "$srcRuntime\minimax-remover" $rel))) { $hasMinimax = $false; break }
-    }
-    if ($hasMinimax) {
-        foreach ($rel in $mmFiles) {
-            $dst = Join-Path "$dstRuntime\minimax-remover" $rel
-            New-Item -ItemType Directory -Force -Path (Split-Path -Parent $dst) | Out-Null
-            Copy-Item -LiteralPath (Join-Path "$srcRuntime\minimax-remover" $rel) -Destination $dst -Force
-        }
-    }
-    if ($IncludeFallback -or -not $hasMinimax) {
-        if (Test-Path -LiteralPath "$srcRuntime\propainter") {
-            $null = & robocopy "$srcRuntime\propainter" "$dstRuntime\propainter" /MIR /XD .git __pycache__ inputs results /NFL /NDL /NJH /NJS /NC /NS
-            if ($LASTEXITCODE -ge 8) { throw "Robocopy propainter failed" }
-        }
-        if (Test-Path -LiteralPath "$srcRuntime\lama\big-lama.pt") {
-            Copy-Item -LiteralPath "$srcRuntime\lama\big-lama.pt" -Destination "$dstRuntime\lama\big-lama.pt" -Force
-        }
+    if (Test-Path -LiteralPath "$srcRuntime\lama\big-lama.pt") {
+        Copy-Item -LiteralPath "$srcRuntime\lama\big-lama.pt" -Destination "$dstRuntime\lama\big-lama.pt" -Force
     }
 } else {
-    Write-Host "[3/4] 已指定 -SkipModels，跳过模型拷贝。" -ForegroundColor DarkGray
+    Write-Host "[3/4] All-in-One 镜像已内置 PP-OCRv4 与 MiniMax-Remover 模型，无需重复拷贝 .runtime。" -ForegroundColor DarkGray
 }
 
 # 4. Generate double-click batch helpers

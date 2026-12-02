@@ -1,6 +1,8 @@
 services:
   quzimu:
-    build: .
+    build:
+      context: .
+      target: ${QUZIMU_BUILD_TARGET:-allinone}
     image: ${QUZIMU_IMAGE:-quzimu:cuda}
     container_name: quzimu
     restart: unless-stopped
@@ -26,10 +28,12 @@ services:
     volumes:
       - ./data:/app/data
       - ./app:/app/app
-      - ./.runtime/ocr:/app/.runtime/ocr:ro
-      - ./.runtime/lama:/app/.runtime/lama:ro
-      - ./.runtime/propainter:/app/.runtime/propainter:ro
-      - ./.runtime/minimax-remover:/app/.runtime/minimax-remover:ro
+      # 默认使用 allinone 镜像内置的 PP-OCRv4 与 MiniMax-Remover 模型；
+      # 如改用 slim 镜像或需用宿主机自定义模型覆盖，可取消以下挂载注释：
+      # - ./.runtime/ocr:/app/.runtime/ocr:ro
+      # - ./.runtime/lama:/app/.runtime/lama:ro
+      # - ./.runtime/propainter:/app/.runtime/propainter:ro
+      # - ./.runtime/minimax-remover:/app/.runtime/minimax-remover:ro
     deploy:
       resources:
         reservations:

@@ -9,12 +9,14 @@
 #>
 param(
     [string]$DeployDir = "",
+    [string]$Image = "",
     [int]$Port = 8765,
     [string]$AdminPassword = "",
     [string]$GitHubProxy = "",
     [string]$ImageTar = "",
     [bool]$UseChinaMirror = $true,
     [switch]$DownloadModels,
+    [switch]$Pull,
     [switch]$Build,
     [switch]$ConfigureFirewall
 )
@@ -108,16 +110,21 @@ if ($LASTEXITCODE -ne 0) {
 }
 
 # 2. Ensure host directories exist before mount
-Write-Host "[2/5] 准备宿主机持久化目录（data / app / .runtime）..." -ForegroundColor Yellow
-foreach ($rel in @("data", "app", ".runtime\ocr", ".runtime\lama", ".runtime\propainter", ".runtime\minimax-remover")) {
+Write-Host "[2/5] 准备宿主机持久化目录（data / app）..." -ForegroundColor Yellow
+$dirsToCreate = @("data", "app")
+if ($DownloadModels) {
+    $dirsToCreate += @(".runtime\ocr", ".runtime\lama", ".runtime\propainter", ".runtime\minimax-remover")
+}
+foreach ($rel in $dirsToCreate) {
     New-Item -ItemType Directory -Force -Path (Join-Path $DeployDir $rel) | Out-Null
 }
 
-# 3. Prepare .env (LAN URLs + Admin Password)
+# 3. Prepare .env (Image + LAN URLs + Admin Password)
 Write-Host "[3/5] 生成/更新 Docker .env 配置 ..." -ForegroundColor Yellow
 $envPath = Join-Path $DeployDir ".env"
 $envMap = Read-EnvMap $envPath
 $lanUrls = Get-HostLanUrls $Port
+if ($Image) { $envMap["QUZIMU_IMAGE"] = $Image }
 if ($Port) { $envMap["QUZIMU_PORT"] = "$Port" }
 if (-not $envMap["QUZIMU_LAN_URLS"] -and $lanUrls.Count -gt 0) {
     $envMap["QUZIMU_LAN_URLS"] = ($lanUrls -join ",")
@@ -163,7 +170,7 @@ if ($DownloadModels) {
     }
 }
 
-# 4. Load offline image tar OR build/start via docker compose
+# 4. Load offline image tar OR pull registry image OR build/start via docker compose
 Write-Host "[4/5] 准备 Docker 镜像并启动容器 ..." -ForegroundColor Yellow
 if (-not $ImageTar) {
     foreach ($cand in @("quzimu-cuda-image.tar", "quzimu-cuda-image.tar.gz")) {
@@ -172,12 +179,25 @@ if (-not $ImageTar) {
     }
 }
 
+$targetImage = if ($envMap["QUZIMU_IMAGE"]) { $envMap["QUZIMU_IMAGE"] } else { "quzimu:cuda" }
+$hasDockerfile = Test-Path -LiteralPath (Join-Path $DeployDir "Dockerfile")
+$isRemoteImage = ($targetImage -like "*/*")
+
 if ($ImageTar -and (Test-Path -LiteralPath $ImageTar)) {
     Write-Host "  -> 检测到离线镜像包，正在导入: $ImageTar" -ForegroundColor Cyan
     Run-Cmd 'docker' @('load', '-i', $ImageTar)
     Run-Cmd 'docker' @('compose', 'up', '-d', '--no-build')
+} elseif ($isRemoteImage -or (-not $hasDockerfile)) {
+    $hasLocal = (& docker images -q $targetImage 2>$null)
+    if ($Pull -or -not $hasLocal) {
+        Write-Host "  -> 正在从镜像仓库拉取: $targetImage" -ForegroundColor Cyan
+        Run-Cmd 'docker' @('compose', 'pull')
+    } else {
+        Write-Host "  -> 复用本地已拉取镜像: $targetImage（如需强制更新请传 -Pull）" -ForegroundColor DarkGray
+    }
+    Run-Cmd 'docker' @('compose', 'up', '-d', '--no-build')
 } else {
-    $hasImage = (& docker images -q "quzimu:cuda" 2>$null)
+    $hasImage = (& docker images -q $targetImage 2>$null)
     if ($Build -or -not $hasImage) {
         Run-Cmd 'docker' @('compose', 'up', '-d', '--build')
     } else {
