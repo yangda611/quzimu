@@ -30,7 +30,7 @@ const icons = {
 
 const VIEW_META = {
   overview: ["工作台总览", "一站式导入视频、AI 去除硬字幕与二创去重生产"],
-  assets: ["原视频素材库", "管理我的 TikTok 下载与本地导入素材，支持封面预览与备注管理"],
+  assets: ["原视频素材库", "管理我的 TikTok 下载与本地导入素材，支持去除字幕或直接发起二创去重"],
   repair: ["去字幕队列", "GPU 智能擦除硬字幕与水印，完成后可一键发起二创去重"],
   dedup: ["二创去重队列", "独立二次处理队列，支持多策略组合去重与成片下载"],
   team: ["团队队列监控", "实时查看全队算力通道负载与成员排队情况"],
@@ -198,6 +198,11 @@ function jobSpecs(job) {
     if (job.options?.auto) parts.push("全画面自动检测");
     else if (Array.isArray(job.options?.regions)) parts.push(`手动 ${job.options.regions.length} 个选区`);
     else if (job.options?.roi) parts.push("手动选区");
+  } else if (job.kind === "dedup" && job.parent) {
+    const parentJob = jobs.find((item) => item.id === job.parent);
+    if (parentJob) {
+      parts.push(parentJob.kind === "repair" ? "去字幕后去重" : "原视频直接去重");
+    }
   }
   return parts.filter(Boolean).join(" · ");
 }
@@ -418,7 +423,8 @@ function renderOverviewPipeline() {
   const fragment = document.createDocumentFragment();
   for (const src of sources) {
     const rep = repairsByParent.get(src.id);
-    const ded = rep ? dedupsByParent.get(rep.id) : dedupsByParent.get(src.id);
+    const ded = (rep && dedupsByParent.get(rep.id)) || dedupsByParent.get(src.id);
+    const skippedRepair = !rep && Boolean(ded);
     const row = el("div", "pipeline-row");
 
     const info = el("div", "job-info");
@@ -430,8 +436,8 @@ function renderOverviewPipeline() {
     const steps = el("div", "pipeline-steps");
     const s1 = el("span", `step-pill ${src.state === "ready" ? "done" : src.state === "running" ? "running" : ""}`,
       `① 原视频 · ${STATES[src.state]}`);
-    const s2 = el("span", `step-pill ${rep?.state === "ready" ? "done" : rep && (rep.state === "running" || rep.state === "queued") ? "running" : ""}`,
-      rep ? `② 去字幕 · ${STATES[rep.state]}${rep.state === "running" ? ` ${Math.round(rep.progress * 100)}%` : ""}` : "② 去字幕 · 未开始");
+    const s2 = el("span", `step-pill ${rep?.state === "ready" ? "done" : rep && (rep.state === "running" || rep.state === "queued") ? "running" : skippedRepair ? "skipped" : ""}`,
+      rep ? `② 去字幕 · ${STATES[rep.state]}${rep.state === "running" ? ` ${Math.round(rep.progress * 100)}%` : ""}` : (skippedRepair ? "② 去字幕 · 已跳过" : "② 去字幕 · 未开始"));
     const s3 = el("span", `step-pill ${ded?.state === "ready" ? "dedup-done" : ded && (ded.state === "running" || ded.state === "queued") ? "running" : ""}`,
       ded ? `③ 去重 · ${STATES[ded.state]}${ded.state === "running" ? ` ${Math.round(ded.progress * 100)}%` : ""}` : "③ 去重 · 未开始");
     steps.append(s1, el("span", "step-arrow", "→"), s2, el("span", "step-arrow", "→"), s3);
@@ -445,6 +451,7 @@ function renderOverviewPipeline() {
       acts.append(makeDownloadLink(rep, "下载去字幕版", "sm-btn", true));
     } else if (src.state === "ready") {
       acts.append(makeButton("去除字幕", "captions", () => showPreview(src, true), "primary sm-btn"));
+      acts.append(makeButton("直接去重", "sparkles", () => openDedupModal(src), "dedup-btn sm-btn"));
     } else {
       acts.append(el("span", "toolbar-meta", STATES[src.state]));
     }
@@ -505,16 +512,30 @@ function renderAssetsView() {
       const body = el("div", "asset-body");
       const titleRow = el("div", "job-title-row");
       titleRow.append(el("span", "job-title", displayName(job)));
+      if (job.dedup_count > 0) {
+        titleRow.append(el("span", "dedup-done-badge", `已去重 ×${job.dedup_count}`));
+      }
       titleRow.append(makeButton("修改备注", "edit", () => openNoteModal(job), "edit-note-btn", true));
       body.append(titleRow, el("span", "job-meta", `${jobSpecs(job)} · ${formatDate(job.created)}`));
       if (job.error) body.append(el("div", "job-error-bar", chinese(job.error)));
 
       const acts = el("div", "asset-actions");
       if (job.state === "ready") {
-        acts.append(makeButton("去除字幕", "captions", () => showPreview(job, true), "primary sm-btn"));
-        acts.append(makeButton("预览", "eye", () => showPreview(job, false), "", true));
-        acts.append(makeDownloadLink(job, "下载原片"));
-        acts.append(makeButton("删除", "trash", (e) => deleteJob(e, job), "danger-btn", true));
+        acts.classList.add("asset-actions-ready");
+        const primaryRow = el("div", "asset-primary-actions");
+        primaryRow.append(
+          makeButton("去除字幕", "captions", () => showPreview(job, true), "primary sm-btn"),
+          makeButton("直接去重", "sparkles", () => openDedupModal(job), "dedup-btn sm-btn")
+        );
+        const utilRow = el("div", "asset-utility-actions");
+        const dl = makeDownloadLink(job, "下载", "secondary sm-btn", false);
+        dl.title = "下载原片";
+        utilRow.append(
+          makeButton("预览", "eye", () => showPreview(job, false), "secondary sm-btn"),
+          dl,
+          makeButton("删除", "trash", (e) => deleteJob(e, job), "danger-btn", true)
+        );
+        acts.append(primaryRow, utilRow);
       } else if (job.state === "queued" || job.state === "running") {
         acts.append(makeButton("取消下载", "x", (e) => changeJob(e, job, "cancel"), "sm-btn"));
       } else {
@@ -566,7 +587,7 @@ function buildTableRow(job, colClass) {
   const txt = el("div", "job-text");
   const titleRow = el("div", "job-title-row");
   titleRow.append(el("span", "job-title", displayName(job)));
-  if (job.kind === "repair" && job.dedup_count > 0) {
+  if ((job.kind === "repair" || job.kind === "source" || job.kind === "import") && job.dedup_count > 0) {
     titleRow.append(el("span", "dedup-done-badge", `已去重 ×${job.dedup_count}`));
   }
   titleRow.append(makeButton("修改备注", "edit", () => openNoteModal(job), "edit-note-btn", true));
@@ -586,6 +607,7 @@ function buildTableRow(job, colClass) {
   if (job.state === "ready") {
     if (job.kind === "source" || job.kind === "import") {
       acts.append(makeButton("去除字幕", "captions", () => showPreview(job, true), "primary sm-btn"));
+      acts.append(makeButton("直接去重", "sparkles", () => openDedupModal(job), "dedup-btn sm-btn"));
     } else if (job.kind === "repair") {
       acts.append(makeButton("去重处理", "sparkles", () => openDedupModal(job), "dedup-btn sm-btn"));
     } else if (job.kind === "dedup") {
@@ -664,9 +686,9 @@ function renderDedupView() {
   if (!list.length) {
     host.replaceChildren(makeEmpty(
       all.length ? "当前筛选下无去重任务" : "暂无二创去重任务",
-      all.length ? "尝试切换状态筛选或清空搜索词。" : "在「去字幕队列」中找到已完成的视频，点击「去重处理」配置策略后即可加入二次处理队列。",
-      all.length ? null : "前往去字幕队列",
-      () => switchView("repair")
+      all.length ? "尝试切换状态筛选或清空搜索词。" : "可在「原视频素材库」点击「直接去重」，或在「去字幕队列」对已完成视频点击「去重处理」。",
+      all.length ? null : "前往原视频素材库",
+      () => switchView("assets")
     ));
     return;
   }
@@ -1328,7 +1350,10 @@ function syncDedupUI() {
 function openDedupModal(job, previousOptions = null) {
   dedupTarget = job;
   $("dedup-dialog-title").textContent = "二创视频去重配置";
-  $("dedup-dialog-sub").textContent = `当前视频：${displayName(job)} · 提交后将进入独立二次处理队列`;
+  const sourceHint = job.kind === "repair"
+    ? "来源：去字幕成品 · 提交后将进入独立二次处理队列"
+    : "来源：原视频直出（跳过字幕擦除） · 提交后将进入独立二次处理队列";
+  $("dedup-dialog-sub").textContent = `当前视频：${displayName(job)} · ${sourceHint}`;
   applyDedupFormState(previousOptions ? {...defaultDedupState(), ...previousOptions} : defaultDedupState());
   $("dedup-dialog").showModal();
 }

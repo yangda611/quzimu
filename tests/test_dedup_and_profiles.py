@@ -122,6 +122,61 @@ class DedupAndProfileTests(unittest.TestCase):
                 phone.close()
                 bob.close()
 
+    def test_direct_dedup_from_source_and_import_without_repair(self):
+        def source(link, out, check, progress):
+            out.write_bytes(b"downloaded-source")
+            return {"width": 1280, "height": 720, "duration": 12.0, "bytes": 17}
+
+        def dedup(original, out, options, check, progress):
+            out.write_bytes(original.read_bytes() + b"-direct-dedup")
+            return {"width": 1280, "height": 720, "duration": 11.5, "bytes": 30, "engine": "FFmpeg 二创去重"}
+
+        origin = {"Origin": "http://testserver"}
+        with (tempfile.TemporaryDirectory() as temp,
+              patch("quzimu.web.cuda_status", return_value={"ready": False, "device": "None"}),
+              patch("quzimu.web.subtitle_detector_installed", return_value=False),
+              patch("quzimu.web.validate_media", return_value={"width": 1280, "height": 720, "duration": 8.0, "bytes": 14}),
+              patch("quzimu.web.extract_thumbnail", return_value=False),
+              patch("quzimu.runtime.extract_thumbnail", return_value=False)):
+            app = create_app(Path(temp), source=source, dedup=dedup, hosts=["testserver"])
+            with TestClient(app) as client:
+                client.get("/")
+
+                # 1. Uploaded MP4 (import) can directly enter dedup without repair or CUDA
+                imp = client.post(
+                    "/api/imports?name=ep002_final.mp4&note=本地素材",
+                    content=b"uploaded-video",
+                    headers=origin,
+                )
+                self.assertEqual(imp.status_code, 201)
+                imp_job = imp.json()
+
+                ded_imp = client.post(f"/api/jobs/{imp_job['id']}/dedup", json={}, headers=origin)
+                self.assertEqual(ded_imp.status_code, 202)
+                ded_imp_done = self.wait(client, ded_imp.json()["id"], "ready")
+                self.assertEqual(ded_imp_done["parent"], imp_job["id"])
+                self.assertEqual(ded_imp_done["note"], "本地素材")
+                self.assertEqual(client.get(f"/api/files/{ded_imp_done['id']}").content, b"uploaded-video-direct-dedup")
+
+                # 2. Downloaded TikTok (source) can directly enter dedup without repair or CUDA
+                src = client.post("/api/sources", json={
+                    "url": "https://www.tiktok.com/@acct/video/987654321",
+                    "note": "下载素材",
+                }, headers=origin).json()
+                self.wait(client, src["id"], "ready")
+
+                ded_src = client.post(f"/api/jobs/{src['id']}/dedup", json={}, headers=origin)
+                self.assertEqual(ded_src.status_code, 202)
+                ded_src_done = self.wait(client, ded_src.json()["id"], "ready")
+                self.assertEqual(ded_src_done["parent"], src["id"])
+                self.assertEqual(ded_src_done["note"], "下载素材")
+                self.assertEqual(client.get(f"/api/files/{ded_src_done['id']}").content, b"downloaded-source-direct-dedup")
+
+                # 3. Both import and source jobs report dedup_count = 1
+                all_jobs = {j["id"]: j for j in client.get("/api/jobs").json()}
+                self.assertEqual(all_jobs[imp_job["id"]]["dedup_count"], 1)
+                self.assertEqual(all_jobs[src["id"]]["dedup_count"], 1)
+
     def test_dedup_defaults_match_spec(self):
         opts = normalize_dedup_options({})
         self.assertTrue(opts["pip"]["enabled"])

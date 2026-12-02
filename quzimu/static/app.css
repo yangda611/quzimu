@@ -479,6 +479,7 @@ input::placeholder { color: #94a3b8; }
 .step-pill.done { background: var(--brand-soft); border-color: #a7f3d0; color: var(--brand-text); }
 .step-pill.running { background: var(--blue-soft); border-color: #bfdbfe; color: var(--blue-text); }
 .step-pill.dedup-done { background: var(--dedup-soft); border-color: #c7d2fe; color: var(--dedup-text); }
+.step-pill.skipped { background: #f8fafc; border-style: dashed; color: #94a3b8; }
 .step-arrow { color: #cbd5e1; font-size: 12px; }
 
 /* ===== Toolbars ===== */
@@ -620,8 +621,15 @@ input::placeholder { color: #94a3b8; }
   right: 8px;
 }
 .asset-body { padding: 13px 14px; display: flex; flex-direction: column; gap: 8px; flex: 1; }
-.asset-actions { display: flex; align-items: center; gap: 6px; margin-top: auto; padding-top: 6px; border-top: 1px solid #f1f5f9; }
+.asset-actions { display: flex; align-items: center; gap: 6px; margin-top: auto; padding-top: 8px; border-top: 1px solid #f1f5f9; }
 .asset-actions .primary { flex: 1; min-height: 34px; }
+.asset-actions-ready { flex-direction: column; align-items: stretch; gap: 7px; }
+.asset-primary-actions { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
+.asset-primary-actions .primary,
+.asset-primary-actions .dedup-btn { min-height: 34px; width: 100%; padding: 0 10px; }
+.asset-utility-actions { display: flex; align-items: center; gap: 6px; }
+.asset-utility-actions .secondary { flex: 1; min-height: 30px; }
+.asset-utility-actions .icon-button { width: 32px; min-height: 30px; flex: none; }
 
 /* ===== Tables (Repair / Dedup / Asset List) ===== */
 .table-panel { padding: 0; overflow: hidden; }
@@ -631,8 +639,11 @@ input::placeholder { color: #94a3b8; }
   align-items: center;
   padding: 12px 18px;
 }
-.repair-cols, .dedup-cols, .asset-list-cols {
+.repair-cols, .dedup-cols {
   grid-template-columns: minmax(0, 1.85fr) minmax(135px, 0.8fr) minmax(105px, 0.55fr) minmax(265px, 1.25fr);
+}
+.asset-list-cols {
+  grid-template-columns: minmax(0, 1.65fr) minmax(120px, 0.7fr) minmax(100px, 0.5fr) minmax(320px, 1.45fr);
 }
 .table-head {
   background: var(--surface-subtle);

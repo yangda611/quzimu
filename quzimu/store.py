@@ -197,7 +197,7 @@ class Store:
         elif kind == "dedup":
             original = self.owned(db, owner, parent)
             if original["state"] != "ready" or original["kind"] not in ("repair", "source", "import"):
-                raise Rejected(409, "Wait for the subtitle-removed video to be ready.")
+                raise Rejected(409, "Wait for the video to be ready.")
             inherited_note = original.get("note", "")
         if state == "queued":
             total, personal = db.execute(
@@ -317,7 +317,7 @@ class Store:
                 else:
                     job["queue_position"] = None
                     job["queue_ahead"] = 0
-                if job["kind"] == "repair":
+                if job["kind"] in ("repair", "source", "import"):
                     job["dedup_count"] = dedup_counts.get(job["id"], 0)
             return rows
 
